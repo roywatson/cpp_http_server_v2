@@ -16,6 +16,10 @@ struct bio_st;
 
 namespace http::detail {
 
+/// Lets ALPN select "h2" on `ssl`, a session of a TlsContext. Defined with
+/// the ALPN callback, in tls.cpp.
+void offer_http2(ssl_st* ssl) noexcept;
+
 /// Errors that mean "try again": the socket isn't ready, or (blocking) a
 /// timeout expired.
 [[nodiscard]] bool is_retry(const std::error_code& ec) noexcept;
@@ -39,9 +43,11 @@ namespace http::detail {
 /// Neither copyable nor movable: OpenSSL holds a pointer to it.
 class Transport {
 public:
-    /// A plain connection when `tls` is null, a TLS one otherwise. Throws
-    /// std::bad_alloc, or TlsError if OpenSSL can't create the session.
-    Transport(Socket socket, const TlsContext* tls);
+    /// A plain connection when `tls` is null, a TLS one otherwise. With
+    /// `offer_http2`, ALPN selects "h2" for a client that offers it;
+    /// otherwise only "http/1.1". Throws std::bad_alloc, or TlsError if
+    /// OpenSSL can't create the session.
+    Transport(Socket socket, const TlsContext* tls, bool offer_http2 = false);
     ~Transport();
 
     Transport(const Transport&) = delete;
@@ -70,6 +76,18 @@ public:
     /// finished. Such a connection is busy, not idle, though no request
     /// has arrived yet.
     [[nodiscard]] bool handshaking() const noexcept;
+    /// Whether part of a TLS record has arrived after the handshake: data
+    /// on its way that can't be decrypted until the rest arrives. For the
+    /// HTTP code, a request has started. Always false without TLS, whose
+    /// bytes are returned as they arrive.
+    [[nodiscard]] bool request_arriving() const noexcept;
+
+    /// Whether the TLS handshake has finished, with ALPN selecting "h2".
+    [[nodiscard]] bool negotiated_http2() const noexcept;
+
+    /// Whether the TLS handshake has finished (with whatever ALPN chose).
+    /// Always true without TLS.
+    [[nodiscard]] bool handshake_done() const noexcept;
 
     /// After an `operation_would_block`, what the socket must be ready for.
     [[nodiscard]] Interest wants() const noexcept { return wants_; }

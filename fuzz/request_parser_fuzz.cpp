@@ -80,8 +80,9 @@ void check_request(const http::Request& request) {
     // 9112 allows), and the body is exactly that long, however it was framed.
     std::size_t content_length = 0;
     for (const http::HeaderField& field : request.headers) {
-        if (std::ranges::equal(field.name, std::string_view{"content-length"},
-                               [](char a, char b) { return std::tolower(a) == b; })) {
+        if (std::ranges::equal(field.name, std::string_view{"content-length"}, [](char a, char b) {
+                return std::tolower(static_cast<unsigned char>(a)) == b;
+            })) {
             content_length = std::stoul(field.value);
         }
     }

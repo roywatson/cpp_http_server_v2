@@ -14,7 +14,7 @@ if(HTTP_BUILD_FUZZERS AND NOT DEFINED CMAKE_CXX_COMPILER AND NOT DEFINED ENV{CXX
 endif()
 
 project(cpp_http_server
-    VERSION 1.0.1
+    VERSION 2.0.0
     DESCRIPTION "A small HTTP/1.1 server in modern C++20"
     LANGUAGES CXX)
 
@@ -23,6 +23,7 @@ project(cpp_http_server
 option(HTTP_BUILD_TESTS "Build the unit tests" ${PROJECT_IS_TOP_LEVEL})
 option(HTTP_WARNINGS_AS_ERRORS "Treat compiler warnings as errors" ON)
 option(HTTP_ENABLE_CLANG_TIDY "Run clang-tidy on project sources while compiling" OFF)
+option(HTTP_ENABLE_HTTP2 "Build HTTP/2 (HPACK and http2::Session) into the event loops" ON)
 
 set(HTTP_SANITIZER "" CACHE STRING "Sanitizer to build with: '', 'address' (ASan+UBSan) or 'thread'")
 set_property(CACHE HTTP_SANITIZER PROPERTY STRINGS "" address thread)

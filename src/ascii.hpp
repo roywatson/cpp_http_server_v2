@@ -43,6 +43,24 @@ namespace http::detail {
     return c == '\t' || (u >= 0x20 && u != 0x7F);
 }
 
+/// Characters allowed in a request-target: visible ASCII, minus '#' (a
+/// fragment is never sent to the server).
+[[nodiscard]] constexpr bool is_target_char(char c) noexcept {
+    const auto u = static_cast<unsigned char>(c);
+    return u >= 0x21 && u <= 0x7E && c != '#';
+}
+
+/// Whether `authority` is a plausible host[:port], as in an absolute-form
+/// target or HTTP/2's :authority: not empty, no userinfo ("user@", which
+/// RFC 9110 deprecates for http and which can disguise the real host), and
+/// only the characters a host, IP literal or port can contain.
+[[nodiscard]] constexpr bool valid_authority(std::string_view authority) noexcept {
+    constexpr std::string_view allowed = "-._~!$&'()*+,;=:[]%";
+    return !authority.empty() && std::ranges::all_of(authority, [&](char c) {
+        return is_alpha(c) || is_digit(c) || allowed.find(c) != std::string_view::npos;
+    });
+}
+
 /// Removes optional whitespace (spaces and tabs) from both ends.
 [[nodiscard]] constexpr std::string_view trim_ows(std::string_view s) noexcept {
     constexpr std::string_view ows = " \t";

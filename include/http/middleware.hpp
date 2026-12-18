@@ -33,6 +33,8 @@ struct CorsOptions {
     std::vector<std::string> exposed_headers{};
     /// Whether requests with cookies or HTTP authentication are allowed.
     /// Responses then name the origin rather than "*", as browsers require.
+    /// Needs the origins listed: with "*", cors() throws
+    /// std::invalid_argument, as any website could read users' data.
     bool allow_credentials = false;
     /// How long a browser may cache a preflight answer.
     std::optional<std::chrono::seconds> max_age = std::chrono::minutes{10};

@@ -66,6 +66,8 @@ public:
 
     [[nodiscard]] std::uint16_t port() const noexcept { return server_.port(); }
 
+    [[nodiscard]] Server& server() noexcept { return server_; }
+
     /// Stops the server and waits for run() to return.
     void stop();
 

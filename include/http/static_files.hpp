@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <limits>
 #include <string>
 
 namespace http {
@@ -16,9 +17,11 @@ struct StaticFilesOptions {
     std::string param = "path";
     /// Served for a request to a directory, if present in that directory.
     std::string index_file = "index.html";
-    /// Files are read into memory to be served, so larger ones are refused
-    /// with 500. (Streaming large files is a possible later addition.)
-    std::uintmax_t max_file_size = std::uintmax_t{64} * 1024 * 1024;
+    /// Larger files are refused with 500. No limit by default: files over
+    /// 256 KiB are streamed in 256 KiB pieces, so a file's size doesn't
+    /// bound the memory it takes to serve. (Until 1.1, files were read
+    /// whole, and the default limit was 64 MiB.)
+    std::uintmax_t max_file_size = std::numeric_limits<std::uintmax_t>::max();
     /// Whether names starting with '.' (e.g. .git, .env) may be served.
     /// When false they get 404, as if they didn't exist.
     bool serve_hidden = false;
@@ -63,6 +66,11 @@ struct StaticFilesOptions {
 /// If-Modified-Since gets 304 Not Modified if the file hasn't changed, and
 /// If-Match or If-Unmodified-Since that don't hold get 412 (see
 /// evaluate_preconditions()).
+///
+/// A GET with a Range header for one range gets just that part (206
+/// Partial Content), or 416 if it starts past the end, so downloads can be
+/// resumed and media players can seek. If-Range makes it conditional on the
+/// client's copy being current. See evaluate_range().
 class StaticFiles {
 public:
     /// Throws std::filesystem::filesystem_error if `root` doesn't exist, or

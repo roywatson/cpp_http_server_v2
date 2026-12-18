@@ -80,6 +80,13 @@ struct CorsPolicy {
         , max_age{options.max_age ? std::to_string(options.max_age->count()) : ""} {
         require_tokens(options.allowed_headers, "allowed_headers");
         require_tokens(options.exposed_headers, "exposed_headers");
+        // Credentials name the requesting origin, so with "*" any website
+        // could read responses meant for the user's own session: the
+        // classic CORS misconfiguration. Origins must then be listed.
+        if (any_origin && credentials) {
+            throw std::invalid_argument(
+                "CorsOptions: allow_credentials needs the origins listed, not \"*\"");
+        }
     }
 
     [[nodiscard]] bool allows(std::string_view origin) const {
@@ -87,8 +94,9 @@ struct CorsPolicy {
     }
 
     /// Whether responses name the requesting origin, rather than "*", and
-    /// so differ by origin.
-    [[nodiscard]] bool names_origin() const noexcept { return !any_origin || credentials; }
+    /// so differ by origin. (Credentials need listed origins, so they name
+    /// it too.)
+    [[nodiscard]] bool names_origin() const noexcept { return !any_origin; }
 
     [[nodiscard]] Response apply(const Request& request, const Next& next) const {
         const auto origin = request.headers.get("Origin");
@@ -331,8 +339,12 @@ Router::MiddlewareFunction compression(CompressionOptions options) {
         const bool streamed = static_cast<bool>(response.stream);
         const bool eligible =
             allows_body(response.status) && !response.headers.contains("Content-Encoding") &&
+            // A part's Content-Range counts bytes of the uncompressed file.
+            !response.headers.contains("Content-Range") &&
             compressible(response.headers.get("Content-Type").value_or(""), options.types) &&
-            (streamed || response.body.size() >= options.min_size) && !no_transform(response);
+            (streamed ? response.stream_size.value_or(options.min_size) : response.body.size()) >=
+                options.min_size &&
+            !no_transform(response);
         if (!eligible) {
             return response;
         }
@@ -344,6 +356,7 @@ Router::MiddlewareFunction compression(CompressionOptions options) {
 
         if (streamed) {
             response.stream = gzip_stream(std::move(response.stream), options.level);
+            response.stream_size.reset(); // Unknown until it has been compressed.
         } else {
             std::string compressed = detail::gzip(response.body, options.level);
             if (compressed.size() >= response.body.size()) {
@@ -353,6 +366,10 @@ Router::MiddlewareFunction compression(CompressionOptions options) {
         }
         response.headers.set("Content-Encoding", "gzip");
         weaken_etag(response);
+        // Ranges are served from the uncompressed bytes, so offering them
+        // for the gzipped body would be wrong. (A client resuming with
+        // If-Range and the weak ETag gets the whole file, uncompressed.)
+        response.headers.remove("Accept-Ranges");
         return response;
     };
 }

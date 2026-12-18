@@ -12,12 +12,14 @@
 #include <openssl/ssl.h>
 
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <format>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -112,6 +114,18 @@ public:
 
     void stop() { server_.stop(); }
 
+    void set_tls(std::shared_ptr<const TlsContext> tls) {
+        server_.server().set_tls(std::move(tls));
+    }
+
+    [[nodiscard]] std::shared_ptr<const TlsContext> tls() { return server_.server().tls(); }
+
+    /// Where the server's certificate files are.
+    [[nodiscard]] TlsOptions files() const {
+        return {.certificate_chain = dir_.path() / "cert.pem",
+                .private_key = dir_.path() / "key.pem"};
+    }
+
     [[nodiscard]] std::vector<std::string> errors() const {
         const std::scoped_lock lock{errors_->mutex};
         return errors_->messages;
@@ -192,6 +206,14 @@ TEST_CASE("TlsContext reports what failed to load", "[tls]") {
                                     .private_key = good.private_key}),
                         TlsError);
     }
+    SECTION("a key-exchange group OpenSSL doesn't know") {
+        TlsOptions options = good;
+        options.groups = "X25519:no-such-group";
+        CHECK_THROWS_MATCHES(
+            TlsContext(options), TlsError,
+            Catch::Matchers::MessageMatches(Catch::Matchers::ContainsSubstring("TLS groups") &&
+                                            Catch::Matchers::ContainsSubstring("no-such-group")));
+    }
     SECTION("a key that belongs to another certificate") {
         const TempDir other;
         const TlsOptions mismatched = write_certificate(other, make_test_certificate());
@@ -233,8 +255,36 @@ TEST_CASE("TLS server accepts TLS 1.2", "[tls][server]") {
     CHECK(client.read_response().body == "hello");
 }
 
+TEST_CASE("TLS server agrees keys only in the groups it is given", "[tls][server]") {
+    const IoModel io = GENERATE(IoModel::Threads, IoModel::Events);
+    CAPTURE(io);
+    TlsServer server{io};
+    TlsOptions options = server.files();
+    options.groups = "X25519:P-256";
+    server.set_tls(make_tls_context(options));
+
+    // The client's defaults include X25519, which it sends a key share for.
+    CHECK(TlsClient{server.port(), certificate()}.group() == "x25519");
+    // The server's order doesn't override the client's key share.
+    CHECK(TlsClient{server.port(), certificate(), {.groups = "P-256:X25519"}}.group() ==
+          "secp256r1");
+    // A client offering only one of the groups gets it.
+    CHECK(TlsClient{server.port(), certificate(), {.groups = "P-384:P-256"}}.group() ==
+          "secp256r1");
+    // One offering neither can't connect.
+    CHECK_THROWS(TlsClient{server.port(), certificate(), {.groups = "P-384"}});
+}
+
 TEST_CASE("TLS server negotiates no ALPN protocol it doesn't speak", "[tls][server]") {
-    const TlsServer server{IoModel::Events};
+    // The thread pool speaks HTTP/1.1 only, and so do the event loops in a
+    // build without HTTP/2. (The event loops' h2 is in http2_server_test.)
+#if HTTP_ENABLE_HTTP2
+    const IoModel io = IoModel::Threads;
+#else
+    const IoModel io = GENERATE(IoModel::Threads, IoModel::Events);
+#endif
+    CAPTURE(io);
+    const TlsServer server{io};
     SECTION("a client offering only h2 gets no ALPN answer, and can still use HTTP/1.1") {
         TlsClient client{server.port(), certificate(), {.alpn = {"h2"}, .max_version = 0}};
         CHECK(client.alpn().empty());
@@ -391,6 +441,26 @@ TEST_CASE("A busy thread pool doesn't shed a connection mid-handshake", "[tls][s
     CHECK_FALSE(server_closed(handshaking));
 }
 
+TEST_CASE("A request whose first TLS record is still arriving isn't idle", "[tls][server]") {
+    // Request bytes can't be decrypted until their whole record has
+    // arrived. Before then the connection looked idle, so a stop (or, in
+    // the thread pool, load) closed it on a request already being sent.
+    const IoModel io = GENERATE(IoModel::Threads, IoModel::Events);
+    CAPTURE(io);
+    TlsServer server{io};
+    TlsClient client{server.port(), certificate()};
+    const std::string records = client.seal("GET /hello HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    const std::size_t half = records.size() / 2;
+    client.write_raw(std::string_view{records}.substr(0, half));
+    std::this_thread::sleep_for(100ms); // The server has read the first half.
+
+    // A graceful stop closes idle connections, but finishes requests.
+    const std::jthread stopper{[&] { server.stop(); }};
+    std::this_thread::sleep_for(200ms); // Longer than the idle grace on stop.
+    client.write_raw(std::string_view{records}.substr(half));
+    CHECK(client.read_response().body == "hello");
+}
+
 TEST_CASE("TLS server stops with idle TLS connections open", "[tls][server]") {
     const IoModel io = GENERATE(IoModel::Threads, IoModel::Events);
     CAPTURE(io);
@@ -402,6 +472,105 @@ TEST_CASE("TLS server stops with idle TLS connections open", "[tls][server]") {
     const auto start = std::chrono::steady_clock::now();
     server.stop();
     CHECK(std::chrono::steady_clock::now() - start < 1s);
+}
+
+// ---- Replacing the certificate ------------------------------------------------------
+
+TEST_CASE("TLS server uses a new certificate for new connections", "[tls][server][reload]") {
+    const IoModel io = GENERATE(IoModel::Threads, IoModel::Events);
+    CAPTURE(io);
+    TlsServer server{io};
+
+    // A connection made with the first certificate, kept open throughout.
+    TlsClient before{server.port(), certificate()};
+    before.write("GET /hello HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    CHECK(before.read_response().body == "hello");
+
+    const TestCertificate renewed = make_test_certificate();
+    const TempDir dir;
+    const std::shared_ptr<const TlsContext> context =
+        http::make_tls_context(write_certificate(dir, renewed));
+    server.set_tls(context);
+    CHECK(server.tls() == context);
+
+    // New connections get the new certificate: a client trusting only the
+    // old one rejects it, and one trusting the new one is served.
+    CHECK_THROWS_WITH(TlsClient(server.port(), certificate()),
+                      Catch::Matchers::ContainsSubstring("TLS handshake failed"));
+    TlsClient after{server.port(), renewed};
+    after.write("GET /hello HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    CHECK(after.read_response().body == "hello");
+
+    // The connection made before keeps its session.
+    before.write("GET /hello HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    CHECK(before.read_response().body == "hello");
+}
+
+TEST_CASE("Server::set_tls refuses what it can't do", "[tls][server][reload]") {
+    const TempDir dir;
+    const auto context = http::make_tls_context(write_certificate(dir, certificate()));
+
+    SECTION("a plain HTTP server can't start serving TLS") {
+        RunningServer plain{http::test::test_config(), Router{}};
+        CHECK(plain.server().tls() == nullptr);
+        CHECK_THROWS_AS(plain.server().set_tls(context), std::logic_error);
+    }
+    SECTION("a TLS server can't drop TLS") {
+        TlsServer server{IoModel::Threads};
+        CHECK_THROWS_AS(server.set_tls(nullptr), std::invalid_argument);
+        CHECK(server.tls() != nullptr);
+    }
+}
+
+TEST_CASE("TLS server replaces its certificate while clients connect",
+          "[tls][server][reload][concurrency]") {
+    const IoModel io = GENERATE(IoModel::Threads, IoModel::Events);
+    CAPTURE(io);
+    TlsServer server{io};
+    // The same certificate, reloaded into a new context again and again: the
+    // clients keep trusting it, and every replacement races with handshakes.
+    const TlsOptions files = server.files();
+    std::atomic<bool> done{false};
+    std::jthread reloader{[&] {
+        while (!done.load()) {
+            server.set_tls(http::make_tls_context(files));
+            std::this_thread::sleep_for(1ms);
+        }
+    }};
+
+    constexpr int clients = 4;
+    constexpr int connections = 10;
+    std::mutex mutex;
+    std::vector<std::string> failures;
+    {
+        std::vector<std::jthread> threads;
+        threads.reserve(clients);
+        for (int c = 0; c < clients; ++c) {
+            threads.emplace_back([&] {
+                for (int i = 0; i < connections; ++i) {
+                    try {
+                        TlsClient client{server.port(), certificate()};
+                        client.write("GET /hello HTTP/1.1\r\nHost: localhost\r\n"
+                                     "Connection: close\r\n\r\n");
+                        if (client.read_response().body != "hello") {
+                            const std::scoped_lock lock{mutex};
+                            failures.emplace_back("wrong answer");
+                        }
+                    } catch (const std::exception& e) {
+                        const std::scoped_lock lock{mutex};
+                        failures.emplace_back(e.what());
+                    }
+                }
+            });
+        }
+    }
+    done.store(true);
+    reloader.join();
+    for (const std::string& failure : failures) {
+        UNSCOPED_INFO(failure);
+    }
+    CHECK(failures.empty());
+    CHECK(server.errors().empty());
 }
 
 TEST_CASE("TLS server serves many clients at once", "[tls][server][concurrency]") {

@@ -150,6 +150,28 @@ TEST_CASE("A streamed response is serialized chunked", "[response][chunked]") {
                                  "5\r\nHello\r\n7\r\n, world\r\n0\r\n\r\n");
 }
 
+TEST_CASE("A streamed response of known size is serialized with Content-Length",
+          "[response][chunked]") {
+    const Response response = dated(
+        Response::streaming(Status::Ok, "text/plain", pieces_of({"Hello", "", ", world"}), 12));
+    CHECK(http::default_framing(response) == http::Framing::ContentLength);
+    CHECK(serialize(response) == "HTTP/1.1 200 OK\r\n"
+                                 "Content-Type: text/plain\r\n"
+                                 "Date: Sun, 06 Nov 1994 08:49:37 GMT\r\n"
+                                 "Content-Length: 12\r\n"
+                                 "\r\n"
+                                 "Hello, world");
+
+    SECTION("a stream of another size than declared is an error") {
+        CHECK_THROWS_AS(
+            serialize(Response::streaming(Status::Ok, "text/plain", pieces_of({"Hello"}), 6)),
+            std::length_error);
+        CHECK_THROWS_AS(
+            serialize(Response::streaming(Status::Ok, "text/plain", pieces_of({"Hello"}), 4)),
+            std::length_error);
+    }
+}
+
 TEST_CASE("serialize_head writes the framing it is asked for", "[response][chunked]") {
     const Response response = dated(Response::text(Status::Ok, "Hello"));
     using http::Framing;

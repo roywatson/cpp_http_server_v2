@@ -81,9 +81,17 @@ public:
     /// event loops. Where the platform can, readiness wakes only one of the
     /// pollers waiting on it rather than all of them (epoll's EPOLLEXCLUSIVE);
     /// kqueue wakes them all, and those that lose the race find nothing to
-    /// do. Don't modify() a descriptor added this way.
+    /// do (see shared_wakes_one). Don't modify() a descriptor added this way.
     /// Throws std::system_error on failure.
     void add_shared(int fd, std::uint64_t token);
+
+    /// Whether add_shared() wakes only one of the Pollers waiting on a
+    /// descriptor (epoll) rather than all of them (kqueue).
+#ifdef __linux__
+    static constexpr bool shared_wakes_one = true;
+#else
+    static constexpr bool shared_wakes_one = false;
+#endif
 
     /// Changes what `fd` is watched for. Throws std::system_error on failure.
     void modify(int fd, Interest interest, std::uint64_t token);

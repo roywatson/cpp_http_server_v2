@@ -1,6 +1,7 @@
 #include "http/response.hpp"
 
 #include "ascii.hpp"
+#include "current_date.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -51,14 +52,19 @@ Response Response::error(Status status) {
     return text(status, std::format("{} {}\n", code(status), reason_phrase(status)));
 }
 
-Response Response::streaming(Status status, std::string content_type, BodyStream stream) {
-    Response response{.status = status, .headers = {}, .body = {}, .stream = std::move(stream)};
+Response Response::streaming(Status status, std::string content_type, BodyStream stream,
+                             std::optional<std::uint64_t> size) {
+    Response response{.status = status,
+                      .headers = {},
+                      .body = {},
+                      .stream = std::move(stream),
+                      .stream_size = size};
     response.headers.set("Content-Type", std::move(content_type));
     return response;
 }
 
 Framing default_framing(const Response& response) noexcept {
-    return response.stream ? Framing::Chunked : Framing::ContentLength;
+    return response.stream && !response.stream_size ? Framing::Chunked : Framing::ContentLength;
 }
 
 std::string serialize_head(const Response& response, Framing framing) {
@@ -77,7 +83,9 @@ std::string serialize_head(const Response& response, Framing framing) {
     if (allows_body(response.status)) {
         switch (framing) {
         case Framing::ContentLength:
-            std::format_to(sink, "Content-Length: {}\r\n", response.body.size());
+            std::format_to(sink, "Content-Length: {}\r\n",
+                           response.stream ? response.stream_size.value_or(0)
+                                           : response.body.size());
             break;
         case Framing::Chunked:
             out += "Transfer-Encoding: chunked\r\n";
@@ -87,7 +95,7 @@ std::string serialize_head(const Response& response, Framing framing) {
         }
     }
     if (!response.headers.contains("Date")) {
-        std::format_to(sink, "Date: {}\r\n", format_http_date(std::chrono::system_clock::now()));
+        std::format_to(sink, "Date: {}\r\n", detail::current_http_date());
     }
 
     out += "\r\n";
@@ -105,6 +113,16 @@ std::string serialize(const Response& response) {
     }
     if (!response.stream) {
         return out + response.body;
+    }
+    if (response.stream_size) {
+        const std::size_t head_size = out.size();
+        while (auto piece = response.stream()) {
+            out += *piece;
+        }
+        if (out.size() - head_size != *response.stream_size) {
+            throw std::length_error("body stream produced a body of another size than declared");
+        }
+        return out;
     }
     while (auto piece = response.stream()) {
         if (!piece->empty()) {

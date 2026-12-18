@@ -16,21 +16,16 @@ namespace http {
 using detail::iequals;
 using detail::is_digit;
 using detail::is_field_value_char;
+using detail::is_target_char;
 using detail::is_token;
 using detail::trim_ows;
+using detail::valid_authority;
 
 namespace {
 
 /// RFC 9112 asks servers to ignore at least one empty line before a request
 /// line. A few are tolerated, but not an unbounded stream of them.
 constexpr std::size_t max_leading_empty_lines = 4;
-
-/// Characters allowed in a request-target: visible ASCII, minus '#' (a
-/// fragment is never sent to the server).
-[[nodiscard]] constexpr bool is_target_char(char c) noexcept {
-    const auto u = static_cast<unsigned char>(c);
-    return u >= 0x21 && u <= 0x7E && c != '#';
-}
 
 /// Parses a Content-Length value: one or more digits, nothing else.
 [[nodiscard]] std::optional<std::size_t> parse_content_length(std::string_view value) noexcept {
@@ -211,6 +206,9 @@ ParseResult RequestParser::parse(std::string_view input) {
         }
         pos += std::get<std::size_t>(chunked);
     }
+    if (state_ == State::Complete) {
+        continue_due_ = false; // The body came with the headers.
+    }
 
     return {.status = state_ == State::Complete ? ParseStatus::Complete : ParseStatus::NeedMore,
             .consumed = pos};
@@ -230,6 +228,8 @@ void RequestParser::reset() {
     header_bytes_ = 0;
     body_remaining_ = 0;
     chunked_ = false;
+    continue_due_ = false;
+    target_authority_.reset();
 }
 
 ParseResult RequestParser::fail(ParseError error, std::size_t consumed) noexcept {
@@ -284,6 +284,10 @@ std::optional<ParseError> RequestParser::on_header_line(std::string_view line,
     } else {
         state_ = body_remaining_ > 0 ? State::Body : State::Complete;
     }
+    // An HTTP/1.0 client can't expect 100 Continue (RFC 9110, 10.1.1).
+    const auto expect = request_.headers.get("Expect");
+    continue_due_ =
+        request_.version == Version::Http11 && expect && iequals(*expect, "100-continue");
     return std::nullopt;
 }
 
@@ -512,9 +516,11 @@ std::optional<ParseError> RequestParser::parse_target(std::string_view target) {
         if (target.size() > scheme.size() && iequals(target.substr(0, scheme.size()), scheme)) {
             const std::string_view rest = target.substr(scheme.size());
             const auto authority_end = rest.find_first_of("/?");
-            if (authority_end == 0) {
-                return ParseError::BadRequest; // Empty authority.
+            const std::string_view authority = rest.substr(0, authority_end);
+            if (!valid_authority(authority)) {
+                return ParseError::BadRequest;
             }
+            target_authority_ = std::string{authority};
             path_and_query = authority_end == std::string_view::npos ? std::string_view{}
                                                                      : rest.substr(authority_end);
             absolute_form = true;
@@ -581,6 +587,13 @@ std::optional<ParseError> RequestParser::finish_headers() {
     const std::size_t host_count = request_.headers.count("Host");
     if (host_count > 1 || (request_.version == Version::Http11 && host_count == 0)) {
         return ParseError::BadRequest;
+    }
+    // With an absolute-form target, the target names the host, and Host is
+    // ignored (RFC 9112, section 3.2.2). Replacing it means routes and
+    // middleware see the host the request was for, whichever they read.
+    if (target_authority_) {
+        request_.headers.set("Host", std::move(*target_authority_));
+        target_authority_.reset();
     }
 
     if (request_.headers.contains("Transfer-Encoding")) {

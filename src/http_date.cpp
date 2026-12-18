@@ -1,12 +1,15 @@
 #include "http/http_date.hpp"
 
 #include "ascii.hpp"
+#include "current_date.hpp"
 
 #include <algorithm>
 #include <array>
 #include <cstddef>
 #include <format>
 #include <iterator>
+#include <string>
+#include <string_view>
 
 namespace http {
 
@@ -207,6 +210,21 @@ std::string format_http_date(chrono::sys_seconds time) {
 std::string format_http_date(chrono::system_clock::time_point time) {
     return format_http_date(chrono::floor<chrono::seconds>(time));
 }
+
+namespace detail {
+
+std::string_view current_http_date() {
+    thread_local chrono::sys_seconds formatted_for{};
+    thread_local std::string date;
+    const auto now = chrono::floor<chrono::seconds>(chrono::system_clock::now());
+    if (now != formatted_for || date.empty()) {
+        date = format_http_date(now);
+        formatted_for = now;
+    }
+    return date;
+}
+
+} // namespace detail
 
 std::optional<chrono::sys_seconds> parse_http_date(std::string_view text) {
     text = detail::trim_ows(text);

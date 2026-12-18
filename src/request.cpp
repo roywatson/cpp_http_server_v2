@@ -2,6 +2,7 @@
 
 #include "ascii.hpp"
 
+#include <algorithm>
 #include <array>
 #include <utility>
 
@@ -61,16 +62,27 @@ std::string_view to_string(Version version) noexcept {
         return "HTTP/1.0";
     case Version::Http11:
         return "HTTP/1.1";
+    case Version::Http2:
+        return "HTTP/2";
     }
     return "HTTP/?";
 }
 
 bool Request::keep_alive() const noexcept {
-    const auto connection = headers.get("Connection");
-    if (version == Version::Http11) {
-        return !connection || !list_contains(*connection, "close");
+    // A list may be split over several field lines, so every Connection
+    // field counts. "close" wins over "keep-alive".
+    const auto connection_has = [this](std::string_view token) {
+        return std::ranges::any_of(headers, [token](const HeaderField& field) {
+            return iequals(field.name, "Connection") && list_contains(field.value, token);
+        });
+    };
+    if (version == Version::Http2) {
+        return true;
     }
-    return connection && list_contains(*connection, "keep-alive");
+    if (connection_has("close")) {
+        return false;
+    }
+    return version == Version::Http11 || connection_has("keep-alive");
 }
 
 } // namespace http

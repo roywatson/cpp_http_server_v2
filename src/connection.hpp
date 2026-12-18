@@ -13,6 +13,7 @@
 #include <array>
 #include <chrono>
 #include <cstddef>
+#include <cstdint>
 #include <optional>
 #include <stop_token>
 #include <string>
@@ -32,6 +33,21 @@ void report_error(const ServerConfig& config, std::string_view context,
 /// Errors that just mean the client went away; not worth reporting.
 [[nodiscard]] bool is_disconnect(const std::error_code& ec) noexcept;
 
+/// Errors from accept() that mean the process or the system is out of
+/// descriptors or memory (EMFILE, ENFILE, ENOBUFS, ENOMEM). On Linux the
+/// connection stays in the backlog, so the listener stays readable, and
+/// accepting again at once would fail again and spin: callers stop
+/// watching the listener for accept_backoff instead. (macOS drops the
+/// connection, but a burst of clients would spin the same way.)
+[[nodiscard]] bool is_out_of_resources(const std::error_code& ec) noexcept;
+
+/// How long to stop accepting after accept() runs out of resources.
+inline constexpr std::chrono::milliseconds accept_backoff{100};
+
+/// The interim response to "Expect: 100-continue": the client may send the
+/// body now.
+inline constexpr std::string_view continue_response = "HTTP/1.1 100 Continue\r\n\r\n";
+
 /// Encodes a response for sending, one block of bytes at a time: first the
 /// status line and headers (with the body, if it is known up front), then,
 /// for a streamed body, one block for each piece the stream produces, framed
@@ -39,8 +55,8 @@ void report_error(const ServerConfig& config, std::string_view context,
 /// how they wait for the socket.
 class ResponseWriter {
 public:
-    /// `keep_alive` is the caller's decision. A streamed body sent to an
-    /// HTTP/1.0 client can only be ended by closing the connection, which
+    /// `keep_alive` is the caller's decision. A streamed body of unknown size
+    /// sent to an HTTP/1.0 client can only be ended by closing the connection, which
     /// overrides it: see keep_alive().
     ResponseWriter(Response response, bool keep_alive, bool head_only, Version version,
                    const ServerConfig& config);
@@ -63,6 +79,9 @@ public:
 
 private:
     [[nodiscard]] std::string encode_head();
+    /// Counts a piece of a stream of known size against it, throwing
+    /// std::length_error if the body is too long or (once `ended`) short.
+    void check_size(std::size_t piece, bool ended);
 
     Response response_;
     const ServerConfig* config_;
@@ -71,6 +90,7 @@ private:
     bool head_only_;
     bool head_sent_ = false;
     bool done_ = false;
+    std::uint64_t remaining_ = 0; ///< Of a stream of known size, still to come.
 };
 
 /// Reports the exception being handled, thrown by `writer`'s body stream,
@@ -84,9 +104,11 @@ void report_stream_failure(const ServerConfig& config, const ResponseWriter& wri
 /// The 503 sent to a connection the server has no room for.
 [[nodiscard]] std::string service_unavailable_response();
 
-/// Calls config.on_access, if set.
+/// Calls config.on_access, if set. Never throws: a failing hook is
+/// reported through config.on_error, so it can't end a connection, or the
+/// server when called while accepting.
 void log_access(const ServerConfig& config, std::string_view method, std::string_view target,
-                Status status, std::size_t bytes_sent, std::chrono::microseconds duration);
+                Status status, std::size_t bytes_sent, std::chrono::microseconds duration) noexcept;
 
 /// How long a closing connection waits for the client to finish sending,
 /// and how much of its input is discarded before giving up. See
@@ -99,11 +121,11 @@ inline constexpr std::size_t linger_max_bytes = std::size_t{64} * 1024;
 class Connection {
 public:
     /// `pool` is the pool this connection runs on; its queue length drives
-    /// load shedding (see serve_requests()). With config.tls, the connection
-    /// is served over TLS. Throws TlsError or std::bad_alloc if the TLS
-    /// session can't be created.
+    /// load shedding (see serve_requests()). With `tls`, the connection is
+    /// served over TLS; it needn't outlive the constructor. Throws TlsError
+    /// or std::bad_alloc if the TLS session can't be created.
     Connection(Socket socket, const Router& router, const ServerConfig& config,
-               const ThreadPool& pool);
+               const ThreadPool& pool, const TlsContext* tls);
 
     /// Serves the connection to completion. Stop requests close idle
     /// connections at once and make busy ones close after their current
@@ -131,6 +153,9 @@ private:
     /// Parses what is buffered: a result if a request (or an error) is
     /// complete, nullopt if more input is needed.
     [[nodiscard]] std::optional<ReadResult> try_parse();
+    /// Sends "100 Continue" to a client waiting for it before sending a
+    /// body. A failure shows up as the read that follows failing.
+    void send_continue() noexcept;
     /// Reads into the buffer, waiting at most `timeout`.
     [[nodiscard]] Received receive(std::chrono::milliseconds timeout);
     /// Sends everything `writer` produces. Returns false if the connection

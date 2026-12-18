@@ -12,6 +12,8 @@ std::string_view reason_phrase(Status status) noexcept {
         return "Accepted";
     case Status::NoContent:
         return "No Content";
+    case Status::PartialContent:
+        return "Partial Content";
     case Status::MovedPermanently:
         return "Moved Permanently";
     case Status::Found:
@@ -44,6 +46,8 @@ std::string_view reason_phrase(Status status) noexcept {
         return "Content Too Large";
     case Status::UriTooLong:
         return "URI Too Long";
+    case Status::RangeNotSatisfiable:
+        return "Range Not Satisfiable";
     case Status::UnsupportedMediaType:
         return "Unsupported Media Type";
     case Status::RequestHeaderFieldsTooLarge:

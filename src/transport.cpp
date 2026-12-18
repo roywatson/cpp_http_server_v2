@@ -9,6 +9,7 @@
 #include <climits>
 #include <cstddef>
 #include <format>
+#include <string_view>
 
 namespace http::detail {
 
@@ -82,7 +83,7 @@ bool is_retry(const std::error_code& ec) noexcept {
     return ec == std::errc::operation_would_block || ec == std::errc::timed_out;
 }
 
-Transport::Transport(Socket socket, const TlsContext* tls)
+Transport::Transport(Socket socket, const TlsContext* tls, bool offer_http2)
     : socket_{std::move(socket)} {
     if (tls == nullptr) {
         return;
@@ -100,6 +101,9 @@ Transport::Transport(Socket socket, const TlsContext* tls)
     BIO_set_init(bio, 1);
     SSL_set_bio(ssl, bio, bio); // The session owns the BIO now.
     SSL_set_accept_state(ssl);  // The server side: the first read handshakes.
+    if (offer_http2) {
+        detail::offer_http2(ssl);
+    }
     ssl_ = ssl;
 }
 
@@ -124,8 +128,28 @@ int Transport::bio_write(std::span<const std::byte> data) noexcept {
     return static_cast<int>(n);
 }
 
+bool Transport::handshake_done() const noexcept {
+    return ssl_ == nullptr || SSL_is_init_finished(ssl_) == 1;
+}
+
+bool Transport::negotiated_http2() const noexcept {
+    if (ssl_ == nullptr || SSL_is_init_finished(ssl_) != 1) {
+        return false;
+    }
+    const unsigned char* protocol = nullptr;
+    unsigned int length = 0;
+    SSL_get0_alpn_selected(ssl_, &protocol, &length);
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast): bytes to chars
+    return std::string_view{reinterpret_cast<const char*>(protocol), length} == "h2";
+}
+
 bool Transport::handshaking() const noexcept {
     return ssl_ != nullptr && received_ && SSL_is_init_finished(ssl_) != 1;
+}
+
+bool Transport::request_arriving() const noexcept {
+    // SSL_has_pending also counts a record read in part.
+    return ssl_ != nullptr && SSL_is_init_finished(ssl_) == 1 && SSL_has_pending(ssl_) == 1;
 }
 
 void Transport::classify(int result, std::error_code& ec) noexcept {

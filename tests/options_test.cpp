@@ -75,6 +75,30 @@ TEST_CASE("parse_options reads --tls-cert and --tls-key together", "[options]") 
     CHECK_THAT(key_only.message, Catch::Matchers::ContainsSubstring("go together"));
 }
 
+TEST_CASE("parse_options reads --tls-groups, only with a certificate", "[options]") {
+    const auto options = options_from(
+        {"--tls-cert", "cert.pem", "--tls-key", "key.pem", "--tls-groups", "X25519:P-256"});
+    CHECK(options.tls_groups == "X25519:P-256");
+    const http::TlsOptions tls = app::tls_options(options);
+    CHECK(tls.certificate_chain == "cert.pem");
+    CHECK(tls.private_key == "key.pem");
+    CHECK(tls.groups == "X25519:P-256");
+    CHECK(options_from({}).tls_groups.empty());
+
+    const Exit alone = exit_from({"--tls-groups", "X25519"});
+    CHECK(alone.status == 2);
+    CHECK_THAT(alone.message, Catch::Matchers::ContainsSubstring("needs --tls-cert"));
+    const Exit empty = exit_from({"--tls-cert", "c.pem", "--tls-key", "k.pem", "--tls-groups="});
+    CHECK(empty.status == 2);
+    CHECK_THAT(empty.message, Catch::Matchers::ContainsSubstring("invalid TLS groups"));
+}
+
+TEST_CASE("parse_options reads --no-http2", "[options]") {
+    CHECK(options_from({}).http2 == http::http2_available);
+    CHECK_FALSE(options_from({"--no-http2"}).http2);
+    CHECK(exit_from({"--no-http2=1"}).status == 2);
+}
+
 TEST_CASE("parse_options reads --no-gzip", "[options]") {
     CHECK(options_from({}).compression);
     CHECK_FALSE(options_from({"--no-gzip"}).compression);

@@ -282,6 +282,8 @@ TEST_CASE("A 304 carries the validators of the variant the client cached",
     SECTION("the uncompressed one") {
         const Response response = router.handle(make_request({{"If-None-Match", R"("abc")"}}));
         CHECK(response.headers.get("ETag") == R"("abc")");
+        // Whether its 200 varied is unknown here, and a cache keeps the
+        // stored Vary anyway.
         CHECK_FALSE(response.headers.contains("Vary"));
     }
 }
@@ -342,6 +344,55 @@ TEST_CASE("compression streams small bodies too, whose size isn't known",
           "[compression][chunked]") {
     Response response = compressing(counting_stream(1)).handle(make_request(gzip_ok()));
     CHECK(response.headers.get("Content-Encoding") == "gzip");
+}
+
+TEST_CASE("compression judges a stream of known size by its size", "[compression][chunked]") {
+    // A large file, streamed with its Content-Length.
+    const std::string text(4096, 'a');
+    const auto known = [&text](std::size_t size) {
+        return Response::streaming(
+            Status::Ok, "text/plain",
+            [&text, sent = false]() mutable -> std::optional<std::string> {
+                return std::exchange(sent, true) ? std::nullopt : std::optional{text};
+            },
+            size);
+    };
+
+    SECTION("large enough: gzipped, and its size is no longer known") {
+        Response response = compressing(known(text.size())).handle(make_request(gzip_ok()));
+        CHECK(response.headers.get("Content-Encoding") == "gzip");
+        CHECK_FALSE(response.stream_size.has_value());
+        std::string all;
+        for (const std::string& piece : pieces(response)) {
+            all += piece;
+        }
+        CHECK(gunzip(all) == text);
+    }
+    SECTION("below the minimum size: left alone, like a small whole body") {
+        CompressionOptions options;
+        options.min_size = 8192;
+        const Response response =
+            compressing(known(text.size()), options).handle(make_request(gzip_ok()));
+        CHECK_FALSE(response.headers.contains("Content-Encoding"));
+        CHECK(response.stream_size == text.size());
+    }
+}
+
+TEST_CASE("compression leaves partial content alone", "[compression][range]") {
+    // Content-Range counts bytes of the uncompressed representation.
+    Response part = Response::text(Status::PartialContent, std::string(4096, 'a'));
+    part.headers.set("Content-Range", "bytes 0-4095/10000");
+    const Response response = compressing(part).handle(make_request(gzip_ok()));
+    CHECK_FALSE(response.headers.contains("Content-Encoding"));
+    CHECK(response.body == std::string(4096, 'a'));
+}
+
+TEST_CASE("compression stops offering ranges for what it gzips", "[compression][range]") {
+    Response whole = Response::text(Status::Ok, std::string(4096, 'a'));
+    whole.headers.set("Accept-Ranges", "bytes");
+    const Router router = compressing(whole);
+    CHECK_FALSE(router.handle(make_request(gzip_ok())).headers.contains("Accept-Ranges"));
+    CHECK(router.handle(make_request()).headers.get("Accept-Ranges") == "bytes");
 }
 
 TEST_CASE("compression leaves a stream alone for a client without gzip", "[compression][chunked]") {

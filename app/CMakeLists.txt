@@ -1,7 +1,10 @@
 # The app's own code, as a library so the tests can link it.
 add_library(http_app STATIC
     options.cpp
-    shutdown_signals.cpp)
+    reload_signal.cpp
+    routes.cpp
+    shutdown_signals.cpp
+    tls_reload.cpp)
 target_include_directories(http_app PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
 target_link_libraries(http_app PUBLIC http::core)
 http_configure_target(http_app)

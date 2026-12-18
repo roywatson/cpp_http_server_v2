@@ -283,13 +283,24 @@ TEST_CASE("cors with \"*\" allows any origin", "[middleware][cors]") {
 
 TEST_CASE("cors names the origin when credentials are allowed", "[middleware][cors]") {
     // Browsers refuse "*" for requests with credentials.
-    const Router router = cors_router({.allowed_origins = {"*"}, .allow_credentials = true});
+    const Router router =
+        cors_router({.allowed_origins = {std::string{site}}, .allow_credentials = true});
 
     const Response response =
-        router.handle(make_request(Method::Get, "/hello", {{"Origin", "https://anyone.example"}}));
-    CHECK(response.headers.get("Access-Control-Allow-Origin") == "https://anyone.example");
+        router.handle(make_request(Method::Get, "/hello", {{"Origin", std::string{site}}}));
+    CHECK(response.headers.get("Access-Control-Allow-Origin") == site);
     CHECK(response.headers.get("Access-Control-Allow-Credentials") == "true");
     CHECK(response.headers.get("Vary") == "Origin");
+}
+
+TEST_CASE("cors refuses credentials for any origin", "[middleware][cors]") {
+    // Otherwise every website could read responses made with the user's
+    // cookies.
+    CHECK_THROWS_AS(http::cors({.allowed_origins = {"*"}, .allow_credentials = true}),
+                    std::invalid_argument);
+    CHECK_THROWS_AS(
+        http::cors({.allowed_origins = {std::string{site}, "*"}, .allow_credentials = true}),
+        std::invalid_argument);
 }
 
 TEST_CASE("cors exposes the listed response headers", "[middleware][cors]") {

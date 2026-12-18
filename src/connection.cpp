@@ -37,16 +37,22 @@ bool is_disconnect(const std::error_code& ec) noexcept {
            ec == std::errc::invalid_argument || ec == std::errc::protocol_error;
 }
 
+bool is_out_of_resources(const std::error_code& ec) noexcept {
+    return ec == std::errc::too_many_files_open || ec == std::errc::too_many_files_open_in_system ||
+           ec == std::errc::no_buffer_space || ec == std::errc::not_enough_memory;
+}
+
 ResponseWriter::ResponseWriter(Response response, bool keep_alive, bool head_only, Version version,
                                const ServerConfig& config)
     : response_{std::move(response)}
     , config_{&config}
     , keep_alive_{keep_alive}
     , head_only_{head_only} {
-    if (response_.stream && allows_body(response_.status)) {
+    if (response_.stream && allows_body(response_.status) && !response_.stream_size) {
         // HEAD gets the same framing headers that GET would, without a body.
         framing_ = version == Version::Http11 ? Framing::Chunked : Framing::CloseDelimited;
     }
+    remaining_ = response_.stream_size.value_or(0);
     if (framing_ == Framing::CloseDelimited) {
         keep_alive_ = false;
     }
@@ -74,7 +80,7 @@ std::optional<std::string> ResponseWriter::next() {
     if (!head_sent_) {
         head_sent_ = true;
         std::string head = encode_head();
-        if (head_only_ || !allows_body(response_.status) || framing_ == Framing::ContentLength) {
+        if (head_only_ || !allows_body(response_.status) || !response_.stream) {
             done_ = true;
             if (!head_only_ && allows_body(response_.status)) {
                 head += response_.body;
@@ -86,14 +92,33 @@ std::optional<std::string> ResponseWriter::next() {
         std::optional<std::string> piece = response_.stream();
         if (!piece) {
             done_ = true;
+            check_size(0, true);
             if (framing_ == Framing::Chunked) {
                 return std::string{last_chunk};
             }
             return std::nullopt;
         }
         if (!piece->empty()) {
+            check_size(piece->size(), false);
             return framing_ == Framing::Chunked ? encode_chunk(*piece) : std::move(*piece);
         }
+    }
+}
+
+void ResponseWriter::check_size(std::size_t piece, bool ended) {
+    if (!response_.stream_size) {
+        return;
+    }
+    // The Content-Length is already out, so a body of another size can't
+    // be sent correctly: the caller abandons the connection.
+    if (piece > remaining_) {
+        throw std::length_error(std::format("body stream produced more than the {} bytes declared",
+                                            *response_.stream_size));
+    }
+    remaining_ -= piece;
+    if (ended && remaining_ > 0) {
+        throw std::length_error(std::format("body stream ended {} bytes short of the {} declared",
+                                            remaining_, *response_.stream_size));
     }
 }
 
@@ -119,13 +144,21 @@ std::string service_unavailable_response() {
 }
 
 void log_access(const ServerConfig& config, std::string_view method, std::string_view target,
-                Status status, std::size_t bytes_sent, std::chrono::microseconds duration) {
-    if (config.on_access) {
+                Status status, std::size_t bytes_sent,
+                std::chrono::microseconds duration) noexcept {
+    if (!config.on_access) {
+        return;
+    }
+    try {
         config.on_access({.method = method,
                           .target = target,
                           .status = status,
                           .bytes_sent = bytes_sent,
                           .duration = duration});
+    } catch (const std::exception& e) {
+        report_error(config, "access log failed", e.what());
+    } catch (...) {
+        report_error(config, "access log failed", "unknown exception");
     }
 }
 
@@ -151,8 +184,8 @@ void report_error(const ServerConfig& config, std::string_view context,
 }
 
 Connection::Connection(Socket socket, const Router& router, const ServerConfig& config,
-                       const ThreadPool& pool)
-    : transport_{std::move(socket), config.tls.get()}
+                       const ThreadPool& pool, const TlsContext* tls)
+    : transport_{std::move(socket), tls}
     , router_{router}
     , config_{config}
     , pool_{pool}
@@ -298,9 +331,17 @@ std::optional<Connection::ReadResult> Connection::try_parse() {
     case ParseStatus::Error:
         return status_for(parser_.error().value_or(ParseError::BadRequest));
     case ParseStatus::NeedMore:
+        if (parser_.take_continue()) {
+            send_continue();
+        }
         break;
     }
     return std::nullopt;
+}
+
+void Connection::send_continue() noexcept {
+    std::error_code ec;
+    static_cast<void>(transport_.write_all(std::as_bytes(std::span{continue_response}), ec));
 }
 
 Connection::Received Connection::receive(std::chrono::milliseconds timeout) {
@@ -318,7 +359,9 @@ Connection::Received Connection::receive(std::chrono::milliseconds timeout) {
             return Received::Closed; // End of stream: the client closed, or the server is stopping.
         }
         if (ec == std::errc::timed_out) {
-            return Received::TimedOut;
+            // Part of a TLS record counts as data: a request has started,
+            // though none of it can be decrypted yet.
+            return transport_.request_arriving() ? Received::Data : Received::TimedOut;
         }
     }
     if (!is_disconnect(ec)) {

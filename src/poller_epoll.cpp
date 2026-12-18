@@ -17,11 +17,13 @@ namespace {
 
 [[nodiscard]] epoll_event make_event(Interest interest, std::uint64_t token) noexcept {
     epoll_event event{};
-    // EPOLLRDHUP reports a peer's half-close even when only writing is
-    // watched, so a connection that is gone is noticed promptly.
-    event.events = EPOLLRDHUP;
+    // EPOLLRDHUP (a peer's half-close) only with reading: a client that has
+    // shut down its sending side may still be reading the response, and
+    // level-triggered, the half-close would wake a waiting writer on every
+    // wait. A peer that is gone altogether is still reported, by EPOLLHUP
+    // or EPOLLERR, which epoll always reports.
     if (has(interest, Interest::Read)) {
-        event.events |= EPOLLIN;
+        event.events |= EPOLLIN | EPOLLRDHUP;
     }
     if (has(interest, Interest::Write)) {
         event.events |= EPOLLOUT;

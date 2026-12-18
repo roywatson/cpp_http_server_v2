@@ -10,6 +10,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <span>
 #include <string>
 #include <string_view>
@@ -39,6 +40,10 @@ struct TlsClientOptions {
     std::vector<std::string> alpn{"http/1.1"};
     /// The highest TLS version to offer (e.g. TLS1_2_VERSION); 0 for any.
     int max_version = 0;
+    /// The key-exchange groups to offer, in OpenSSL's list format; empty
+    /// for OpenSSL's defaults. (The initializer spares designated
+    /// initializers that leave it out a missing-field warning.)
+    std::string groups = {}; // NOLINT(readability-redundant-member-init)
 };
 
 /// A blocking TLS client on a loopback connection, verifying the server's
@@ -59,6 +64,13 @@ public:
     /// Writes all of `text`. Throws std::runtime_error on failure.
     void write(std::string_view text);
 
+    /// Encrypts `text` into TLS records without sending them, so a test can
+    /// send them in pieces with write_raw(). Throws std::runtime_error on
+    /// failure.
+    [[nodiscard]] std::string seal(std::string_view text);
+    /// Sends bytes from seal() as they are.
+    void write_raw(std::string_view bytes);
+
     /// Like Socket::read_some: 0 with no error at the end of the stream.
     [[nodiscard]] std::size_t read_some(std::span<std::byte> buffer, std::error_code& ec);
 
@@ -73,11 +85,24 @@ public:
     [[nodiscard]] std::string alpn() const;
     /// The TLS version, e.g. "TLSv1.3".
     [[nodiscard]] std::string version() const;
+    /// The key-exchange group the handshake used, e.g. "x25519".
+    [[nodiscard]] std::string group() const;
 
 private:
-    ssl_ctx_st* context_ = nullptr;
-    ssl_st* ssl_ = nullptr;
+    struct ContextDeleter {
+        void operator()(ssl_ctx_st* context) const noexcept;
+    };
+
+    struct SessionDeleter {
+        void operator()(ssl_st* ssl) const noexcept;
+    };
+
+    // Owned by unique_ptr, so a constructor that throws part way frees
+    // what it made. Declared after the socket, so they're freed before it
+    // closes.
     Socket socket_;
+    std::unique_ptr<ssl_ctx_st, ContextDeleter> context_;
+    std::unique_ptr<ssl_st, SessionDeleter> ssl_;
     std::string buffer_; ///< Bytes read past the last response.
 };
 

@@ -12,6 +12,7 @@ enum class Status {
     Created = 201,
     Accepted = 202,
     NoContent = 204,
+    PartialContent = 206,
 
     MovedPermanently = 301,
     Found = 302,
@@ -31,6 +32,7 @@ enum class Status {
     ContentTooLarge = 413,
     UriTooLong = 414,
     UnsupportedMediaType = 415,
+    RangeNotSatisfiable = 416,
     RequestHeaderFieldsTooLarge = 431,
 
     InternalServerError = 500,

@@ -66,4 +66,23 @@ TEST_CASE("Request::keep_alive follows the version's default", "[request]") {
         request.headers.add("Connection", "Upgrade, CLOSE");
         CHECK_FALSE(request.keep_alive());
     }
+
+    SECTION("the list may be split over several Connection fields") {
+        request.version = Version::Http11;
+        request.headers.add("Connection", "keep-alive");
+        request.headers.add("Connection", "close");
+        CHECK_FALSE(request.keep_alive());
+
+        Request old;
+        old.version = Version::Http10;
+        old.headers.add("Connection", "Upgrade");
+        old.headers.add("Connection", "keep-alive");
+        CHECK(old.keep_alive());
+    }
+
+    SECTION("close wins over keep-alive") {
+        request.version = Version::Http10;
+        request.headers.add("Connection", "keep-alive, close");
+        CHECK_FALSE(request.keep_alive());
+    }
 }

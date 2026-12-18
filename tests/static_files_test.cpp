@@ -7,7 +7,9 @@
 #include <catch2/matchers/catch_matchers_string.hpp>
 
 #include <chrono>
+#include <cstdint>
 #include <filesystem>
+#include <format>
 #include <stdexcept>
 #include <string>
 
@@ -22,7 +24,8 @@ using http::test::TempDir;
 
 namespace {
 
-/// A site with a nested directory, a file outside the root, and a hidden file.
+/// A site with a nested directory, a file outside the root, and a hidden file
+/// and directory.
 ///
 ///     <tmp>/secret.txt          outside the root
 ///     <tmp>/www/index.html
@@ -30,6 +33,7 @@ namespace {
 ///     <tmp>/www/docs/index.html
 ///     <tmp>/www/empty/          no index file
 ///     <tmp>/www/.env
+///     <tmp>/www/css/.hidden/x
 struct Site {
     TempDir dir;
     std::filesystem::path root = dir.path() / "www";
@@ -41,6 +45,7 @@ struct Site {
         dir.write("www/docs/index.html", "<h1>docs</h1>");
         dir.make_directory("www/empty");
         dir.write("www/.env", "PASSWORD=hunter2");
+        dir.write("www/css/.hidden/x", "hidden");
     }
 
     [[nodiscard]] Router router(StaticFilesOptions options = {}) const {
@@ -109,6 +114,12 @@ TEST_CASE("StaticFiles redirects a directory without a trailing slash", "[static
     CHECK(response.status == Status::MovedPermanently);
     CHECK(response.headers.get("Location") == "/docs/");
 
+    SECTION("a path starting with // can't redirect to another host") {
+        // A browser reads "//docs/" as the host "docs": an open redirect.
+        CHECK(get(router, "//docs").headers.get("Location") == "/docs/");
+        CHECK(get(router, "///docs").headers.get("Location") == "/docs/");
+    }
+
     SECTION("the Location is percent-encoded and keeps the query") {
         site.dir.make_directory("www/my docs");
         Request request;
@@ -132,13 +143,170 @@ TEST_CASE("StaticFiles answers 404 for what it won't or can't serve", "[static]"
 
 TEST_CASE("StaticFiles can serve hidden files when allowed", "[static]") {
     const Site site;
-    CHECK(get(site.router({.serve_hidden = true}), "/.env").status == Status::Ok);
+    const Router router = site.router({.serve_hidden = true});
+    CHECK(get(router, "/.env").status == Status::Ok);
+    CHECK(get(router, "/css/.hidden/x").body == "hidden");
+}
+
+namespace {
+
+/// Bytes that differ from piece to piece, so a piece out of order shows.
+std::string patterned(std::size_t size) {
+    std::string out(size, '\0');
+    for (std::size_t i = 0; i < size; ++i) {
+        out[i] = static_cast<char>('a' + ((i / 1000) % 26));
+    }
+    return out;
+}
+
+} // namespace
+
+TEST_CASE("StaticFiles streams a large file with its size", "[static][chunked]") {
+    const Site site;
+    constexpr std::size_t piece = std::size_t{256} * 1024;
+    const std::string content = patterned((3 * piece) + 123);
+    site.dir.write("www/big.bin", content);
+
+    const Response response = get(site.router(), "/big.bin");
+    REQUIRE(response.status == Status::Ok);
+    REQUIRE(response.stream);
+    CHECK(response.body.empty());
+    CHECK(response.stream_size == content.size());
+    CHECK(response.headers.get("Content-Type") == "application/octet-stream");
+    CHECK(response.headers.contains("ETag"));
+
+    std::string streamed;
+    std::size_t pieces = 0;
+    while (const auto next = response.stream()) {
+        CHECK(next->size() <= piece); // Memory per response stays at one piece.
+        streamed += *next;
+        ++pieces;
+    }
+    CHECK(pieces == 4);
+    CHECK(streamed == content);
+
+    SECTION("a file of exactly one piece is still read whole") {
+        site.dir.write("www/one.bin", content.substr(0, piece));
+        const Response whole = get(site.router(), "/one.bin");
+        CHECK_FALSE(whole.stream);
+        CHECK(whole.body.size() == piece);
+    }
+}
+
+TEST_CASE("StaticFiles fails a stream whose file shrinks while it is sent", "[static][chunked]") {
+    const Site site;
+    const std::string content = patterned(std::size_t{600} * 1024);
+    site.dir.write("www/big.bin", content);
+
+    const Response response = get(site.router(), "/big.bin");
+    REQUIRE(response.stream);
+    static_cast<void>(response.stream()); // The first piece.
+    std::filesystem::resize_file(site.root / "big.bin", 100);
+    CHECK_THROWS(response.stream());
 }
 
 TEST_CASE("StaticFiles refuses files over the size limit", "[static]") {
     const Site site;
     CHECK(get(site.router({.max_file_size = 3}), "/css/site.css").status ==
           Status::InternalServerError);
+}
+
+namespace {
+
+/// A GET for `path` with the given Range (and If-Range, if not empty).
+Response get_range(const Router& router, std::string path, std::string range,
+                   std::string if_range = "") {
+    Request request;
+    request.method = Method::Get;
+    request.target = path;
+    request.path = std::move(path);
+    request.headers.add("Range", std::move(range));
+    if (!if_range.empty()) {
+        request.headers.add("If-Range", std::move(if_range));
+    }
+    return router.handle(request);
+}
+
+} // namespace
+
+TEST_CASE("StaticFiles serves a byte range with 206", "[static][range]") {
+    const Site site;
+    const Router router = site.router();
+
+    const Response whole = get(router, "/css/site.css");
+    CHECK(whole.headers.get("Accept-Ranges") == "bytes"); // Ranges are offered.
+
+    const Response part = get_range(router, "/css/site.css", "bytes=2-4");
+    CHECK(part.status == Status::PartialContent);
+    CHECK(part.body == "dy ");
+    CHECK(part.headers.get("Content-Range") == "bytes 2-4/7");
+    CHECK(part.headers.get("Content-Type") == "text/css; charset=utf-8");
+    CHECK(part.headers.get("ETag") == whole.headers.get("ETag"));
+
+    CHECK(get_range(router, "/css/site.css", "bytes=-2").body == "{}");
+    CHECK(get_range(router, "/css/site.css", "bytes=5-").body == "{}");
+}
+
+TEST_CASE("StaticFiles answers 416 for a range past the end", "[static][range]") {
+    const Site site;
+    const Response response = get_range(site.router(), "/css/site.css", "bytes=7-");
+    CHECK(response.status == Status::RangeNotSatisfiable);
+    CHECK(response.headers.get("Content-Range") == "bytes */7");
+}
+
+TEST_CASE("StaticFiles sends the whole file when the range can't be used", "[static][range]") {
+    const Site site;
+    const Router router = site.router();
+    const std::string etag{get(router, "/css/site.css").headers.get("ETag").value_or("")};
+
+    SECTION("If-Range names the current version: the part") {
+        CHECK(get_range(router, "/css/site.css", "bytes=0-3", etag).status ==
+              Status::PartialContent);
+    }
+    SECTION("If-Range names another version: all of it") {
+        const Response response = get_range(router, "/css/site.css", "bytes=0-3", R"("old")");
+        CHECK(response.status == Status::Ok);
+        CHECK(response.body == "body {}");
+    }
+    SECTION("several ranges, or a malformed one") {
+        CHECK(get_range(router, "/css/site.css", "bytes=0-1,3-4").status == Status::Ok);
+        CHECK(get_range(router, "/css/site.css", "bytes=4-1").status == Status::Ok);
+    }
+    SECTION("HEAD ignores Range") {
+        Request request;
+        request.method = Method::Head;
+        request.target = request.path = "/css/site.css";
+        request.headers.add("Range", "bytes=0-3");
+        CHECK(router.handle(request).status == Status::Ok);
+    }
+    SECTION("a precondition fails first") {
+        Request request;
+        request.method = Method::Get;
+        request.target = request.path = "/css/site.css";
+        request.headers.add("Range", "bytes=0-3");
+        request.headers.add("If-None-Match", etag);
+        CHECK(router.handle(request).status == Status::NotModified);
+    }
+}
+
+TEST_CASE("StaticFiles streams a large range from its offset", "[static][range]") {
+    const Site site;
+    constexpr std::size_t piece = std::size_t{256} * 1024;
+    const std::string content = patterned(3 * piece);
+    site.dir.write("www/big.bin", content);
+
+    const std::uint64_t first = piece + 17;
+    const std::uint64_t last = (3 * piece) - 2;
+    const Response response =
+        get_range(site.router(), "/big.bin", std::format("bytes={}-{}", first, last));
+    REQUIRE(response.status == Status::PartialContent);
+    REQUIRE(response.stream);
+    CHECK(response.stream_size == last - first + 1);
+    std::string streamed;
+    while (const auto next = response.stream()) {
+        streamed += *next;
+    }
+    CHECK(streamed == content.substr(first, last - first + 1));
 }
 
 TEST_CASE("StaticFiles works for HEAD through the GET route", "[static]") {

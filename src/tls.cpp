@@ -1,6 +1,7 @@
 #include "http/tls.hpp"
 
 #include "tls_error.hpp"
+#include "transport.hpp" // offer_http2
 
 #include <openssl/bio.h>
 #include <openssl/err.h>
@@ -36,20 +37,36 @@ std::string openssl_error_reason() {
 
 namespace {
 
-/// The ALPN protocol this server speaks, in ALPN's wire format: a length
-/// byte, then the name.
-constexpr std::array<unsigned char, 9> http11_alpn{8, 'h', 't', 't', 'p', '/', '1', '.', '1'};
+/// The ALPN protocols this server speaks, most preferred first, in ALPN's
+/// wire format: each name after a length byte. "h2" only where the
+/// connection's I/O model serves HTTP/2 (detail::offer_http2).
+constexpr std::array<unsigned char, 12> h2_and_http11_alpn{2,   'h', '2', 8,   'h', 't',
+                                                           't', 'p', '/', '1', '.', '1'};
+constexpr std::span<const unsigned char> http11_alpn = std::span{h2_and_http11_alpn}.subspan(3);
 
-/// Chooses "http/1.1" from the protocols the client offers.
-int select_alpn(SSL* /*ssl*/, const unsigned char** out, unsigned char* out_length,
+/// The ex_data index marking a session that may use HTTP/2.
+int http2_index() {
+    static const int index = SSL_get_ex_new_index(0, nullptr, nullptr, nullptr, nullptr);
+    return index;
+}
+
+/// Chooses "h2" (if the session may use it) or "http/1.1" from the
+/// protocols the client offers, in this server's order of preference.
+// The signature is OpenSSL's callback type.
+// NOLINTNEXTLINE(misc-const-correctness)
+int select_alpn(SSL* ssl, const unsigned char** out, unsigned char* out_length,
                 const unsigned char* offered, unsigned int offered_length, void* /*arg*/) {
+    const std::span<const unsigned char> ours =
+        SSL_get_ex_data(ssl, http2_index()) != nullptr
+            ? std::span<const unsigned char>{h2_and_http11_alpn}
+            : http11_alpn;
     unsigned char* selected = nullptr;
     // SSL_select_next_proto takes non-const pointers but doesn't write
     // through them.
     // NOLINTBEGIN(cppcoreguidelines-pro-type-const-cast)
-    const int result = SSL_select_next_proto(
-        &selected, out_length, const_cast<unsigned char*>(http11_alpn.data()),
-        static_cast<unsigned int>(http11_alpn.size()), offered, offered_length);
+    const int result =
+        SSL_select_next_proto(&selected, out_length, const_cast<unsigned char*>(ours.data()),
+                              static_cast<unsigned int>(ours.size()), offered, offered_length);
     // NOLINTEND(cppcoreguidelines-pro-type-const-cast)
     if (result != OPENSSL_NPN_NEGOTIATED) {
         return SSL_TLSEXT_ERR_NOACK; // Carry on without ALPN.
@@ -63,6 +80,15 @@ int select_alpn(SSL* /*ssl*/, const unsigned char** out, unsigned char* out_leng
 }
 
 } // namespace
+
+namespace detail {
+
+void offer_http2(ssl_st* ssl) noexcept {
+    // Any non-null value marks it: the session itself will do.
+    static_cast<void>(SSL_set_ex_data(ssl, http2_index(), ssl));
+}
+
+} // namespace detail
 
 TlsContext::TlsContext(const TlsOptions& options) {
     ERR_clear_error();
@@ -81,6 +107,14 @@ TlsContext::TlsContext(const TlsOptions& options) {
                                         SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER |
                                         SSL_MODE_RELEASE_BUFFERS);
     SSL_CTX_set_alpn_select_cb(context.get(), &select_alpn, nullptr);
+    if (!options.groups.empty() &&
+        SSL_CTX_set1_groups_list(context.get(), options.groups.c_str()) != 1) {
+        // OpenSSL gives no reason here: it only skips names it doesn't know.
+        ERR_clear_error();
+        throw TlsError(std::format("the TLS groups '{}' aren't all known to OpenSSL (expected "
+                                   "names such as X25519, P-256 or X25519MLKEM768)",
+                                   options.groups));
+    }
 
     const std::string chain = options.certificate_chain.string();
     const std::string key = options.private_key.string();

@@ -47,6 +47,11 @@ http_add_fuzz_target(url)
 http_add_fuzz_target(static_files)
 http_add_fuzz_target(conditional)
 http_add_fuzz_target(compression)
+http_add_fuzz_target(range)
+if(HTTP_ENABLE_HTTP2)
+    http_add_fuzz_target(hpack)
+    http_add_fuzz_target(http2)
+endif()
 
 # The compression target tests the library's private gzip encoder, and
 # checks its output with zlib's decoder.

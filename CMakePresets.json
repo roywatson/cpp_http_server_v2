@@ -42,6 +42,16 @@
       }
     },
     {
+      "name": "core",
+      "displayName": "Debug + AddressSanitizer + UBSan, without HTTP/2",
+      "inherits": "base",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug",
+        "HTTP_SANITIZER": "address",
+        "HTTP_ENABLE_HTTP2": "OFF"
+      }
+    },
+    {
       "name": "fuzz",
       "displayName": "libFuzzer + AddressSanitizer + UBSan (LLVM Clang)",
       "inherits": "base",
@@ -67,6 +77,7 @@
     { "name": "release", "configurePreset": "release" },
     { "name": "asan", "configurePreset": "asan" },
     { "name": "tsan", "configurePreset": "tsan" },
+    { "name": "core", "configurePreset": "core" },
     { "name": "fuzz", "configurePreset": "fuzz" },
     { "name": "tidy", "configurePreset": "tidy" }
   ],
@@ -93,6 +104,15 @@
       "inherits": "base",
       "configurePreset": "tsan",
       "environment": { "TSAN_OPTIONS": "halt_on_error=1" }
+    },
+    {
+      "name": "core",
+      "inherits": "base",
+      "configurePreset": "core",
+      "environment": {
+        "ASAN_OPTIONS": "abort_on_error=1",
+        "UBSAN_OPTIONS": "print_stacktrace=1:halt_on_error=1"
+      }
     },
     {
       "name": "fuzz",
@@ -136,6 +156,14 @@
         { "type": "configure", "name": "tsan" },
         { "type": "build", "name": "tsan" },
         { "type": "test", "name": "tsan" }
+      ]
+    },
+    {
+      "name": "core",
+      "steps": [
+        { "type": "configure", "name": "core" },
+        { "type": "build", "name": "core" },
+        { "type": "test", "name": "core" }
       ]
     },
     {

@@ -17,12 +17,12 @@
 # With TLS=1 every scenario runs over HTTPS, with a self-signed certificate
 # made for the run (scripts/make-dev-cert.sh: ECDSA P-256). ab offers at most
 # TLS 1.2: macOS's ab is built on LibreSSL, whose TLS 1.3 client fails
-# against OpenSSL 4 servers (see docs/tls.md).
+# against OpenSSL 4 servers.
 #
 # With --io threads the server runs a fixed number of workers (THREADS), so
 # results don't depend on the machine's core count. The main scenarios use
 # fewer clients than workers; the many-clients scenarios use more, which
-# makes the thread pool shed keep-alive (see docs/benchmarks.md). With
+# makes the thread pool shed keep-alive. With
 # --io events the server runs LOOPS event loops. For how throughput scales
 # with the number of loops, see scripts/scaling.sh.
 #

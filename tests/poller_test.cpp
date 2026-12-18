@@ -130,6 +130,32 @@ TEST_CASE("Poller reports a peer that closed", "[poller]") {
     CHECK((ready[0].readable || ready[0].hangup));
 }
 
+TEST_CASE("Poller doesn't report a half-close to a writer", "[poller]") {
+    // A client may shut down its sending side and still read the response.
+    // While the server waits to write more, that half-close must not wake
+    // it: level-triggered, it would be woken on every wait, and spin.
+    Poller poller;
+    auto [a, b] = socket_pair();
+    a.set_non_blocking(true);
+    const std::array<std::byte, 4096> chunk{};
+    std::error_code ec;
+    while (!ec) {
+        static_cast<void>(a.write_some(chunk, ec)); // Fill the send buffer.
+    }
+    REQUIRE(ec == std::errc::operation_would_block);
+    poller.add(a.native_handle(), Interest::Write, 3);
+    REQUIRE(::shutdown(b.native_handle(), SHUT_WR) == 0);
+
+    std::array<PollEvent, 4> events{};
+    CHECK(poll(poller, events, 50ms).empty());
+
+    // A peer that is gone altogether is still reported.
+    b.close();
+    const auto ready = poll(poller, events);
+    REQUIRE(ready.size() == 1);
+    CHECK((ready[0].writable || ready[0].hangup));
+}
+
 TEST_CASE("Poller watches many descriptors at once", "[poller]") {
     constexpr int count = 50;
     Poller poller;

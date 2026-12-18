@@ -1,4 +1,5 @@
 #include "http/middleware.hpp"
+#include "http/poller.hpp"
 #include "http/server.hpp"
 #include "http/static_files.hpp"
 #include "support/gunzip.hpp"
@@ -6,10 +7,13 @@
 #include "support/net.hpp"
 #include "support/temp_dir.hpp"
 
+#include <arpa/inet.h>
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
 #include <catch2/matchers/catch_matchers_string.hpp>
+#include <netinet/in.h>
 #include <sys/resource.h>
+#include <sys/socket.h>
 
 #include <algorithm>
 #include <array>
@@ -17,8 +21,10 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
+#include <cstdint>
 #include <format>
 #include <latch>
+#include <map>
 #include <mutex>
 #include <optional>
 #include <stdexcept>
@@ -26,6 +32,7 @@
 #include <string_view>
 #include <system_error>
 #include <thread>
+#include <unistd.h>
 #include <utility>
 #include <vector>
 
@@ -100,6 +107,38 @@ TEST_CASE("Server answers a request and keeps the connection open", "[server]") 
 
     write_string(client, get_hello);
     CHECK(read_response(client, buffer).status == 200);
+}
+
+TEST_CASE("Server sends 100 Continue to a client waiting to send its body", "[server]") {
+    // curl, for one, sends "Expect: 100-continue" with bodies over 1 KiB and
+    // waits a second for the 100 before sending the body anyway.
+    const IoModel io = GENERATE(IoModel::Threads, IoModel::Events);
+    CAPTURE(io);
+    RunningServer server{test_config(io), test_router()};
+    Socket client = connect_client(server.port());
+
+    write_string(client, "POST /echo HTTP/1.1\r\nHost: test\r\nExpect: 100-continue\r\n"
+                         "Content-Length: 4\r\n\r\n");
+    client.set_receive_timeout(500ms);
+    constexpr std::string_view interim = "HTTP/1.1 100 Continue\r\n\r\n";
+    std::string received;
+    while (received.size() < interim.size()) {
+        std::array<std::byte, 64> chunk{};
+        std::error_code ec;
+        const std::size_t n =
+            client.read_some(std::span{chunk}.first(interim.size() - received.size()), ec);
+        REQUIRE_FALSE(ec);
+        REQUIRE(n > 0);
+        // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast): bytes to chars
+        received.append(reinterpret_cast<const char*>(chunk.data()), n);
+    }
+    CHECK(received == interim);
+
+    write_string(client, "ping");
+    std::string buffer;
+    const auto response = read_response(client, buffer);
+    CHECK(response.status == 200);
+    CHECK(response.body == "ping");
 }
 
 TEST_CASE("Server answers pipelined requests in order", "[server]") {
@@ -262,6 +301,19 @@ Router streaming_router() {
             return ++line <= 3 ? std::optional{std::format("line {}\n", line)} : std::nullopt;
         });
     });
+    // The same three lines with their size declared, and two streams that
+    // break their declared size.
+    const auto three_lines = [](std::optional<std::uint64_t> size) {
+        return Response::streaming(
+            Status::Ok, "text/plain",
+            [line = 0]() mutable {
+                return ++line <= 3 ? std::optional{std::format("line {}\n", line)} : std::nullopt;
+            },
+            size);
+    };
+    router.get("/sized", [three_lines](const Request&) { return three_lines(21); });
+    router.get("/short", [three_lines](const Request&) { return three_lines(30); });
+    router.get("/long", [three_lines](const Request&) { return three_lines(10); });
     router.get("/broken", [](const Request&) {
         return Response::streaming(Status::Ok, "text/plain",
                                    [sent = false]() mutable -> std::optional<std::string> {
@@ -337,6 +389,130 @@ TEST_CASE("Server ends a streamed response to HTTP/1.0 by closing", "[server][ch
     CHECK_THAT(head, !Catch::Matchers::ContainsSubstring("Transfer-Encoding"));
     CHECK_THAT(head, !Catch::Matchers::ContainsSubstring("Content-Length"));
     CHECK(received.substr(head_end + 4) == "line 1\nline 2\nline 3\n");
+}
+
+TEST_CASE("Server sends a streamed response of known size with Content-Length",
+          "[server][chunked]") {
+    const IoModel io = GENERATE(IoModel::Threads, IoModel::Events);
+    CAPTURE(io);
+    RunningServer server{test_config(io), streaming_router()};
+    Socket client = connect_client(server.port());
+    std::string buffer;
+
+    write_string(client, "GET /sized HTTP/1.1\r\nHost: test\r\n\r\n"
+                         "HEAD /sized HTTP/1.1\r\nHost: test\r\n\r\n" +
+                             std::string{get_hello});
+    const auto sized = read_response(client, buffer);
+    CHECK(sized.headers.get("Content-Length") == "21");
+    CHECK_FALSE(sized.headers.contains("Transfer-Encoding"));
+    CHECK(sized.body == "line 1\nline 2\nline 3\n");
+    // HEAD reports the length, which a chunked stream can't.
+    CHECK(read_response(client, buffer, true).headers.get("Content-Length") == "21");
+    CHECK(read_response(client, buffer).body == "hello"); // Framing intact.
+
+    SECTION("an HTTP/1.0 client keeps its connection") {
+        write_string(client, "GET /sized HTTP/1.0\r\nConnection: keep-alive\r\n\r\n");
+        const auto old = read_response(client, buffer);
+        CHECK(old.headers.get("Connection") == "keep-alive");
+        CHECK(old.body == "line 1\nline 2\nline 3\n");
+        write_string(client, get_hello);
+        CHECK(read_response(client, buffer).body == "hello");
+    }
+}
+
+TEST_CASE("Server abandons a streamed response that breaks its declared size",
+          "[server][chunked]") {
+    const IoModel io = GENERATE(IoModel::Threads, IoModel::Events);
+    const std::string path = GENERATE("/short", "/long");
+    CAPTURE(io, path);
+    std::atomic<int> errors{0};
+    ServerConfig config = test_config(io);
+    config.on_error = [&errors](std::string_view) {
+        ++errors;
+    };
+    RunningServer server{std::move(config), streaming_router()};
+    Socket client = connect_client(server.port());
+
+    write_string(client, "GET " + path + " HTTP/1.1\r\nHost: test\r\n\r\n");
+    // Fewer bytes than the Content-Length, then the end of the connection:
+    // the client can tell the body is incomplete.
+    const std::string received = read_until_closed(client);
+    const auto head_end = received.find("\r\n\r\n");
+    REQUIRE(head_end != std::string::npos);
+    const std::size_t declared = path == "/short" ? 30 : 10;
+    CHECK_THAT(received.substr(0, head_end),
+               Catch::Matchers::ContainsSubstring(std::format("Content-Length: {}", declared)));
+    CHECK(received.size() - (head_end + 4) < declared);
+    server.stop();
+    CHECK(errors == 1);
+}
+
+TEST_CASE("Server streams a large static file, plain and gzipped", "[server][static]") {
+    const IoModel io = GENERATE(IoModel::Threads, IoModel::Events);
+    CAPTURE(io);
+    const TempDir dir;
+    std::string text;
+    for (int i = 0; text.size() < std::size_t{1024} * 1024; ++i) {
+        text += std::format("Line {} of a large text file.\n", i);
+    }
+    dir.write("www/big.txt", text);
+    Router router;
+    router.use(http::compression());
+    router.get("/{path...}", http::StaticFiles{dir.path() / "www"});
+    RunningServer server{test_config(io), std::move(router)};
+    Socket client = connect_client(server.port());
+    std::string buffer;
+
+    write_string(client, "GET /big.txt HTTP/1.1\r\nHost: test\r\n\r\n"
+                         "GET /big.txt HTTP/1.1\r\nHost: test\r\nAccept-Encoding: gzip\r\n\r\n");
+    const auto plain = read_response(client, buffer);
+    CHECK(plain.headers.get("Content-Length") == std::to_string(text.size()));
+    CHECK(plain.body == text);
+
+    // Compressed as it streams, so its size isn't known: sent chunked.
+    const auto gzipped = read_response(client, buffer);
+    CHECK(gzipped.headers.get("Content-Encoding") == "gzip");
+    CHECK(gzipped.headers.get("Transfer-Encoding") == "chunked");
+    CHECK(gunzip(gzipped.body) == text);
+}
+
+TEST_CASE("Server serves byte ranges of a static file", "[server][static][range]") {
+    const IoModel io = GENERATE(IoModel::Threads, IoModel::Events);
+    CAPTURE(io);
+    const TempDir dir;
+    std::string text;
+    for (int i = 0; text.size() < std::size_t{1024} * 1024; ++i) {
+        text += std::format("Line {} of a large text file.\n", i);
+    }
+    dir.write("www/big.txt", text);
+    Router router;
+    router.use(http::compression());
+    router.get("/{path...}", http::StaticFiles{dir.path() / "www"});
+    RunningServer server{test_config(io), std::move(router)};
+    Socket client = connect_client(server.port());
+    std::string buffer;
+
+    // A resumed download: the rest of the file from byte 500000, streamed.
+    // Then a small part, and a range past the end, on the same connection.
+    write_string(client, "GET /big.txt HTTP/1.1\r\nHost: test\r\nRange: bytes=500000-\r\n"
+                         "Accept-Encoding: gzip\r\n\r\n"
+                         "GET /big.txt HTTP/1.1\r\nHost: test\r\nRange: bytes=-10\r\n\r\n"
+                         "GET /big.txt HTTP/1.1\r\nHost: test\r\nRange: bytes=99999999-\r\n\r\n");
+    const auto rest = read_response(client, buffer);
+    CHECK(rest.status == 206);
+    CHECK(rest.headers.get("Content-Range") ==
+          std::format("bytes 500000-{}/{}", text.size() - 1, text.size()));
+    CHECK_FALSE(rest.headers.contains("Content-Encoding")); // Never gzipped.
+    CHECK(rest.headers.get("Content-Length") == std::to_string(text.size() - 500000));
+    CHECK(rest.body == text.substr(500000));
+
+    const auto tail = read_response(client, buffer);
+    CHECK(tail.status == 206);
+    CHECK(tail.body == text.substr(text.size() - 10));
+
+    const auto past = read_response(client, buffer);
+    CHECK(past.status == 416);
+    CHECK(past.headers.get("Content-Range") == std::format("bytes */{}", text.size()));
 }
 
 TEST_CASE("Server abandons a streamed response whose generator throws", "[server][chunked]") {
@@ -523,9 +699,37 @@ TEST_CASE("Server handles more concurrent clients than workers", "[server][concu
 namespace {
 
 /// A router whose /block handler waits until released, to keep a worker busy.
+///
+/// Declare an Unblocker after the server: if a check fails before the test
+/// calls unblock(), the handler is released anyway, so the server's
+/// destructor isn't left waiting for it and the test fails instead of
+/// hanging until ctest's timeout.
 struct BlockingRouter {
     std::latch handler_started{1};
     std::latch release{1};
+
+    /// Releases the handler. Safe to call more than once, from the test thread.
+    void unblock() {
+        if (!release.try_wait()) {
+            release.count_down();
+        }
+    }
+
+    class Unblocker {
+    public:
+        explicit Unblocker(BlockingRouter& router)
+            : router_{router} {}
+
+        Unblocker(const Unblocker&) = delete;
+        Unblocker& operator=(const Unblocker&) = delete;
+        Unblocker(Unblocker&&) = delete;
+        Unblocker& operator=(Unblocker&&) = delete;
+
+        ~Unblocker() { router_.unblock(); }
+
+    private:
+        BlockingRouter& router_;
+    };
 
     Router make() {
         Router router = test_router();
@@ -547,6 +751,7 @@ TEST_CASE("Server answers 503 when every worker is busy and the queue is full",
     config.queue_capacity = 1;
     BlockingRouter blocking;
     RunningServer server{std::move(config), blocking.make()};
+    const BlockingRouter::Unblocker unblocker{blocking};
 
     // A occupies the only worker inside a handler.
     Socket a = connect_client(server.port());
@@ -577,11 +782,129 @@ TEST_CASE("Server answers 503 when every worker is busy and the queue is full",
     }
 
     // Once A's handler returns, the worker moves on to B.
-    blocking.release.count_down();
+    blocking.unblock();
     std::string a_buffer;
     CHECK(read_response(a, a_buffer).status == 200);
     std::string b_buffer;
     CHECK(read_response(b, b_buffer).status == 200);
+}
+
+TEST_CASE("A failing access log hook doesn't stop the server", "[server][threads]") {
+    // The hook runs on the accept thread for a connection turned away; an
+    // exception there used to end run().
+    std::atomic<int> hook_failures{0};
+    ServerConfig config = test_config();
+    config.threads = 1;
+    config.queue_capacity = 1;
+    config.on_access = [](const AccessLogEntry& entry) {
+        if (entry.status == Status::ServiceUnavailable) {
+            throw std::runtime_error("log full");
+        }
+    };
+    config.on_error = [&](std::string_view message) {
+        if (message.starts_with("access log failed")) {
+            ++hook_failures;
+        }
+    };
+    BlockingRouter blocking;
+    RunningServer server{std::move(config), blocking.make()};
+    const BlockingRouter::Unblocker unblocker{blocking};
+
+    Socket a = connect_client(server.port());
+    write_string(a, "GET /block HTTP/1.1\r\nHost: test\r\n\r\n");
+    blocking.handler_started.wait();
+    Socket b = connect_client(server.port());
+    write_string(b, get_hello);
+    Socket c = connect_client(server.port()); // Turned away.
+    write_string(c, get_hello);
+    std::this_thread::sleep_for(100ms);
+    std::string c_buffer;
+    CHECK(read_response(c, c_buffer).status == 503);
+    CHECK(hook_failures.load() >= 1);
+
+    blocking.unblock();
+    std::string a_buffer;
+    CHECK(read_response(a, a_buffer).status == 200);
+    std::string b_buffer;
+    CHECK(read_response(b, b_buffer).status == 200);
+    Socket d = connect_client(server.port());
+    write_string(d, get_hello);
+    std::string d_buffer;
+    CHECK(read_response(d, d_buffer).status == 200);
+}
+
+TEST_CASE("Server pauses accepting while out of descriptors, rather than spin",
+          "[server][limits]") {
+    const IoModel io = GENERATE(IoModel::Threads, IoModel::Events);
+    CAPTURE(io);
+    std::atomic<int> accept_failures{0};
+    ServerConfig config = test_config(io);
+    config.on_error = [&](std::string_view message) {
+        if (message.starts_with("accept failed")) {
+            ++accept_failures;
+        }
+    };
+    RunningServer server{std::move(config), test_router()};
+    // One request first, so every thread the server runs is set up. The
+    // connection stays open, so its descriptors aren't freed during the test.
+    Socket warm_up = connect_client(server.port());
+    write_string(warm_up, get_hello);
+    std::string warm_up_buffer;
+    REQUIRE(read_response(warm_up, warm_up_buffer).status == 200);
+
+    // The client's socket is made now, and connects once the server can't
+    // take another descriptor. Linux leaves the connection in the backlog,
+    // so the listener stays readable and every accept() fails again: the
+    // spin this test is for. macOS drops a connection whose accept() fails.
+    const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    REQUIRE(fd >= 0);
+    Socket client{fd};
+    // Every descriptor below the lowest free one is in use, so with the
+    // limit there, accept() fails with EMFILE.
+    const int lowest_free = ::dup(STDERR_FILENO);
+    REQUIRE(lowest_free >= 0);
+    ::close(lowest_free);
+    rlimit saved{};
+    REQUIRE(::getrlimit(RLIMIT_NOFILE, &saved) == 0);
+    rlimit low = saved;
+    low.rlim_cur = static_cast<rlim_t>(lowest_free);
+    if (::setrlimit(RLIMIT_NOFILE, &low) != 0) {
+        SKIP("can't lower the open-file limit");
+    }
+    {
+        struct Restore {
+            rlimit limit;
+
+            explicit Restore(rlimit saved_limit)
+                : limit{saved_limit} {}
+
+            Restore(const Restore&) = delete;
+            Restore& operator=(const Restore&) = delete;
+            Restore(Restore&&) = delete;
+            Restore& operator=(Restore&&) = delete;
+
+            ~Restore() { ::setrlimit(RLIMIT_NOFILE, &limit); }
+        } const restore{saved};
+
+        sockaddr_in address{};
+        address.sin_family = AF_INET;
+        address.sin_port = htons(server.port());
+        address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast): the sockets API
+        const auto* generic = reinterpret_cast<const sockaddr*>(&address);
+        REQUIRE(::connect(fd, generic, sizeof address) == 0);
+        std::this_thread::sleep_for(500ms);
+    }
+    // Spinning, each accepting thread failed thousands of times; pausing
+    // 100 ms after each failure, a few times.
+    CHECK(accept_failures.load() > 0);
+    CHECK(accept_failures.load() <= 30);
+
+    // With descriptors to spare again, the server accepts again.
+    Socket later = connect_client(server.port());
+    write_string(later, get_hello);
+    std::string buffer;
+    CHECK(read_response(later, buffer).status == 200);
 }
 
 TEST_CASE("Server refuses keep-alive while connections are waiting for a worker",
@@ -590,6 +913,7 @@ TEST_CASE("Server refuses keep-alive while connections are waiting for a worker"
     config.threads = 1;
     BlockingRouter blocking;
     RunningServer server{std::move(config), blocking.make()};
+    const BlockingRouter::Unblocker unblocker{blocking};
 
     Socket a = connect_client(server.port());
     write_string(a, "GET /block HTTP/1.1\r\nHost: test\r\n\r\n");
@@ -599,7 +923,7 @@ TEST_CASE("Server refuses keep-alive while connections are waiting for a worker"
     write_string(b, get_hello);
     // Give the accept loop time to queue B before A's response is sent.
     std::this_thread::sleep_for(100ms);
-    blocking.release.count_down();
+    blocking.unblock();
 
     std::string a_buffer;
     const auto a_response = read_response(a, a_buffer);
@@ -711,6 +1035,39 @@ TEST_CASE("Event loops share the listener and serve connections in parallel", "[
     std::vector<std::thread::id> threads = arrivals.threads;
     std::ranges::sort(threads);
     CHECK(std::ranges::unique(threads).begin() == threads.end()); // All different.
+}
+
+TEST_CASE("Where kqueue would wake every loop, connections go to the loops in turn",
+          "[server][events]") {
+    if constexpr (http::Poller::shared_wakes_one) {
+        SKIP("epoll wakes one loop per connection, so the loops share the listener");
+    }
+    // One thread accepts and deals each connection to the next loop, so 8
+    // connections, one after the other, land twice on each of 4 loops.
+    constexpr std::size_t loops = 4;
+    std::mutex mutex;
+    std::map<std::thread::id, int> served_by;
+    Router router;
+    router.get("/thread", [&](const Request&) {
+        const std::scoped_lock lock{mutex};
+        ++served_by[std::this_thread::get_id()];
+        return Response::text(Status::Ok, "ok");
+    });
+    ServerConfig config = test_config(IoModel::Events);
+    config.loops = loops;
+    RunningServer server{std::move(config), std::move(router)};
+
+    for (std::size_t i = 0; i < 2 * loops; ++i) {
+        Socket client = connect_client(server.port());
+        write_string(client, "GET /thread HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\r\n");
+        std::string buffer;
+        REQUIRE(read_response(client, buffer).status == 200);
+    }
+    const std::scoped_lock lock{mutex};
+    CHECK(served_by.size() == loops);
+    for (const auto& [thread, count] : served_by) {
+        CHECK(count == 2);
+    }
 }
 
 TEST_CASE("Event loop answers 503 beyond max_connections", "[server][events]") {
@@ -900,3 +1257,26 @@ TEST_CASE("Server reports each response to the access log hook", "[server]") {
     REQUIRE(lines.size() == 1);
     CHECK(lines.front() == "GET /missing 404 1");
 }
+
+#if !HTTP_ENABLE_HTTP2
+// A build without HTTP/2 (HTTP_ENABLE_HTTP2=OFF).
+
+TEST_CASE("Server without HTTP/2 built in refuses to be asked for it", "[server]") {
+    CHECK_FALSE(ServerConfig{}.http2);
+    ServerConfig config = test_config(IoModel::Events);
+    config.http2 = true;
+    CHECK_THROWS_AS((http::Server{std::move(config), test_router()}), std::invalid_argument);
+}
+
+TEST_CASE("Server without HTTP/2 built in reads the HTTP/2 preface as HTTP/1.1", "[server]") {
+    // A client with prior knowledge of h2c gets an HTTP/1.1 answer, as from
+    // a server that has never heard of HTTP/2: the preface's request line
+    // names version 2.0.
+    RunningServer server{test_config(IoModel::Events), test_router()};
+    Socket client = connect_client(server.port());
+    std::string buffer;
+    write_string(client, "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n");
+    CHECK(read_response(client, buffer).status == 505);
+    CHECK(server_closed(client));
+}
+#endif

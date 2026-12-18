@@ -7,11 +7,17 @@
 //     <tmp>/www/index.html      inside
 //     <tmp>/www/a/b.txt         inside
 //     <tmp>/www/.env            hidden
+//     <tmp>/www/.private/x.txt  in a hidden directory
+//     <tmp>/www/big.bin         inside, large enough to be streamed
+//     <tmp>/www/.big            hidden, streamed
+//     <tmp>/big-secret.txt      outside the root, streamed
+//     <tmp>/www/big-out  ->  ../big-secret.txt
 //     <tmp>/www/out.txt  ->  ../secret.txt   (a symlink leading out)
 //     <tmp>/www/up       ->  ..              (a directory symlink leading out)
 //     <tmp>/www/list/                        no index: listed
 //     <tmp>/www/list/c.txt
 //     <tmp>/www/list/.hidden-<token>
+//     <tmp>/www/list/.hidden-dir-<token>/
 //     <tmp>/www/list/out-<token>  ->  ../../secret.txt
 //     <tmp>/www/list/up-<token>   ->  ../..
 //
@@ -21,6 +27,11 @@
 // contain the token too, so listing them counts as a failure as well.
 // (A fixed word wouldn't do: the fuzzer can put it in the path, and some
 // responses, such as redirects, repeat the path.)
+//
+// Files over 256 KiB are streamed rather than read whole, so the large
+// ones exercise that path too. Their token is at the end, past the first
+// piece, and a streamed body is read to its end, which must come at
+// exactly its stated size.
 
 #include "check.hpp"
 
@@ -35,6 +46,7 @@
 #include <filesystem>
 #include <format>
 #include <fstream>
+#include <optional>
 #include <random>
 #include <string>
 #include <string_view>
@@ -48,6 +60,16 @@ using http::fuzz::check;
 
 void write_file(const fs::path& file, std::string_view content) {
     std::ofstream{file, std::ios::binary} << content;
+}
+
+/// Larger than the size StaticFiles streams from (256 KiB).
+constexpr std::size_t large_file_size = std::size_t{300} * 1024;
+
+/// A large file's content: filler, then `tail` at the end.
+[[nodiscard]] std::string large_content(std::string_view tail) {
+    std::string content(large_file_size - tail.size(), 'x');
+    content += tail;
+    return content;
 }
 
 [[nodiscard]] std::string random_token() {
@@ -68,11 +90,18 @@ void write_file(const fs::path& file, std::string_view content) {
     write_file(root / "index.html", "index");
     write_file(root / "a" / "b.txt", "b");
     write_file(root / ".env", "hidden " + token);
+    fs::create_directories(root / ".private");
+    write_file(root / ".private" / "x.txt", "in a hidden directory " + token);
+    write_file(root / "big.bin", large_content("end"));
+    write_file(root / ".big", large_content("hidden " + token));
+    write_file(dir / "big-secret.txt", large_content("outside the root " + token));
+    fs::create_symlink("../big-secret.txt", root / "big-out");
     fs::create_symlink("../secret.txt", root / "out.txt");
     fs::create_directory_symlink("..", root / "up");
     fs::create_directories(root / "list");
     write_file(root / "list" / "c.txt", "c");
     write_file(root / "list" / (".hidden-" + token), "hidden " + token);
+    fs::create_directories(root / "list" / (".hidden-dir-" + token));
     fs::create_symlink("../../secret.txt", root / "list" / ("out-" + token));
     fs::create_directory_symlink("../..", root / "list" / ("up-" + token));
     return dir;
@@ -124,7 +153,16 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
     params.add("path", path);
 
     const http::Response response = sandbox.files()(request, params);
-    check(response.body.find(sandbox.token()) == std::string::npos,
+    std::string body = response.body;
+    if (response.stream) {
+        check(response.body.empty(), "a streamed response has no body besides its stream");
+        while (std::optional<std::string> piece = response.stream()) {
+            body += *piece;
+        }
+        check(!response.stream_size || body.size() == *response.stream_size,
+              "a stream produces exactly its stated size");
+    }
+    check(body.find(sandbox.token()) == std::string::npos,
           "nothing outside the root or hidden is served or listed");
     return 0;
 }

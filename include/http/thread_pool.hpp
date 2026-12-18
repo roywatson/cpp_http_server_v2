@@ -108,8 +108,12 @@ public:
             }
             queue_.emplace_back(std::forward<F>(f));
             queued_.store(queue_.size(), std::memory_order_relaxed);
+            // Counted before the lock is released: from then on a worker
+            // may take the task, finish it and count it down. Counted
+            // later, it could wrap the count around and make saturated()
+            // true on an idle pool.
+            outstanding_.fetch_add(1, std::memory_order_relaxed);
         }
-        outstanding_.fetch_add(1, std::memory_order_relaxed);
         ready_.notify_one();
         return true;
     }

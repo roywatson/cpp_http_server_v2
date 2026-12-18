@@ -162,6 +162,27 @@ TEST_CASE("Parser accepts the absolute and asterisk request-target forms", "[par
         CHECK(request.path == "/a/b");
         CHECK(request.query == "c=d");
     }
+    SECTION("absolute-form: the target's host replaces Host") {
+        // RFC 9112, section 3.2.2: Host is ignored. Otherwise handlers and
+        // a proxy in front could disagree about which host was asked for.
+        const Request request = complete_request(
+            "GET http://internal.example:8080/admin HTTP/1.1\r\nHost: public.example\r\n\r\n");
+        CHECK(request.headers.get("Host") == "internal.example:8080");
+        CHECK(request.headers.count("Host") == 1);
+        CHECK(complete_request("GET http://[::1]:80/ HTTP/1.1\r\nHost: x\r\n\r\n")
+                  .headers.get("Host") == "[::1]:80");
+        // Origin-form leaves Host alone.
+        CHECK(complete_request("GET /a HTTP/1.1\r\nHost: x\r\n\r\n").headers.get("Host") == "x");
+    }
+    SECTION("absolute-form needs a plain host") {
+        CHECK(error_for("GET http:///a HTTP/1.1\r\nHost: x\r\n\r\n") == ParseError::BadRequest);
+        // Userinfo can disguise the real host: "http://trusted.example@evil.example/".
+        CHECK(error_for("GET http://a@b.example/ HTTP/1.1\r\nHost: x\r\n\r\n") ==
+              ParseError::BadRequest);
+        CHECK(error_for("GET http://a\"b/ HTTP/1.1\r\nHost: x\r\n\r\n") == ParseError::BadRequest);
+        // Host is still required in HTTP/1.1.
+        CHECK(error_for("GET http://example.com/ HTTP/1.1\r\n\r\n") == ParseError::BadRequest);
+    }
     SECTION("absolute-form without a path means '/'") {
         CHECK(complete_request("GET http://example.com HTTP/1.1\r\nHost: x\r\n\r\n").path == "/");
         const Request request =
@@ -249,6 +270,53 @@ TEST_CASE("Parser leaves pipelined requests in the buffer", "[parser][incrementa
     result = parser.parse(buffer);
     CHECK(result.status == ParseStatus::NeedMore);
     CHECK(buffer == "GET /thi");
+}
+
+TEST_CASE("Parser asks once for 100 Continue when a client expects it", "[parser]") {
+    RequestParser parser;
+    SECTION("headers complete, the body still to come") {
+        const std::string_view headers =
+            "POST /up HTTP/1.1\r\nHost: x\r\nExpect: 100-Continue\r\nContent-Length: 4\r\n\r\n";
+        auto result = parser.parse(headers);
+        REQUIRE(result.status == ParseStatus::NeedMore);
+        CHECK(parser.take_continue());
+        CHECK_FALSE(parser.take_continue()); // Once.
+        result = parser.parse(std::string{headers.substr(result.consumed)} + "data");
+        REQUIRE(result.status == ParseStatus::Complete);
+        CHECK(parser.take_request().body == "data");
+        CHECK_FALSE(parser.take_continue());
+    }
+    SECTION("a chunked body") {
+        static_cast<void>(parser.parse("POST /up HTTP/1.1\r\nHost: x\r\nExpect: 100-continue\r\n"
+                                       "Transfer-Encoding: chunked\r\n\r\n"));
+        CHECK(parser.take_continue());
+    }
+    SECTION("not before the headers are complete") {
+        static_cast<void>(parser.parse("POST /up HTTP/1.1\r\nHost: x\r\nExpect: 100-continue\r\n"));
+        CHECK_FALSE(parser.take_continue());
+    }
+    SECTION("not when the body has already arrived") {
+        CHECK(parser
+                  .parse("POST /up HTTP/1.1\r\nHost: x\r\nExpect: 100-continue\r\n"
+                         "Content-Length: 2\r\n\r\nhi")
+                  .status == ParseStatus::Complete);
+        CHECK_FALSE(parser.take_continue());
+    }
+    SECTION("not without a body") {
+        static_cast<void>(
+            parser.parse("GET / HTTP/1.1\r\nHost: x\r\nExpect: 100-continue\r\n\r\n"));
+        CHECK_FALSE(parser.take_continue());
+    }
+    SECTION("not for HTTP/1.0, which has no 100 Continue") {
+        static_cast<void>(parser.parse("POST /up HTTP/1.0\r\nExpect: 100-continue\r\n"
+                                       "Content-Length: 4\r\n\r\n"));
+        CHECK_FALSE(parser.take_continue());
+    }
+    SECTION("not for other expectations") {
+        static_cast<void>(parser.parse("POST /up HTTP/1.1\r\nHost: x\r\nExpect: something\r\n"
+                                       "Content-Length: 4\r\n\r\n"));
+        CHECK_FALSE(parser.take_continue());
+    }
 }
 
 TEST_CASE("Parser stays in its final state until reset", "[parser][incremental]") {
@@ -618,10 +686,10 @@ TEST_CASE("Parser enforces limits on chunked bodies", "[parser][chunked][limits]
 
 // ---- Randomized robustness checks -------------------------------------------
 //
-// These aren't a substitute for real fuzzing (phase 11 adds libFuzzer), but
-// together with the sanitizer presets they catch crashes, out-of-bounds reads
-// and differences between incremental and one-shot parsing. The seed comes
-// from Catch2, so a failure can be reproduced with --rng-seed.
+// These aren't a substitute for real fuzzing (see fuzz/), but together with
+// the sanitizer presets they catch crashes, out-of-bounds reads and
+// differences between incremental and one-shot parsing. The seed comes from
+// Catch2, so a failure can be reproduced with --rng-seed.
 
 namespace {
 
@@ -640,7 +708,11 @@ std::vector<std::string_view> random_chunks(std::string_view input, std::mt19937
 /// Applies a few random byte-level edits: replace, insert or delete.
 std::string mutate(std::string_view input, std::mt19937& rng) {
     // Bytes that are significant to the parser are over-represented.
-    constexpr std::string_view interesting = "\r\n :/?%#+-0123456789\t\x00\x7F\xFF";
+    // The sv literal keeps the bytes after the embedded NUL, which a view
+    // made from a plain string literal would stop at.
+    using namespace std::string_view_literals;
+    constexpr std::string_view interesting = "\r\n :/?%#+-0123456789\t\x00\x7F\xFF"sv;
+    static_assert(interesting.back() == '\xFF');
 
     std::string out{input};
     std::uniform_int_distribution<int> edit_count_dist{1, 4};
@@ -711,11 +783,13 @@ TEST_CASE("Parser survives random bytes", "[parser][fuzz]") {
         std::ranges::generate(input, [&] { return static_cast<char>(byte_dist(rng)); });
         CAPTURE(i);
 
-        const Outcome outcome = parse_parts(random_chunks(input, rng));
-        // Random bytes may legitimately still be NeedMore; they must never
-        // produce a request that claims to be complete without a request line.
-        if (outcome.status == ParseStatus::Error) {
-            CHECK(outcome.error.has_value());
-        }
+        const Outcome whole = parse_whole(input);
+        const Outcome chunked = parse_parts(random_chunks(input, rng));
+        // Random bytes may legitimately still be NeedMore. Whatever the
+        // outcome, it mustn't depend on how the input was split.
+        REQUIRE(chunked.status == whole.status);
+        REQUIRE(chunked.error == whole.error);
+        REQUIRE(chunked.request == whole.request);
+        CHECK(whole.error.has_value() == (whole.status == ParseStatus::Error));
     }
 }

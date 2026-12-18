@@ -4,12 +4,14 @@
 //
 // Usage: <target>_replay FILE_OR_DIRECTORY...
 // Each directory is read as a corpus: every regular file in it is an input.
+// A path that doesn't exist, or a file that can't be read, is an error: a
+// renamed corpus must fail the test, not replay nothing.
 
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
-#include <filesystem>
 #include <exception>
+#include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <iterator>
@@ -34,14 +36,21 @@ int replay(std::span<char*> args) {
                     inputs.push_back(entry.path());
                 }
             }
-        } else {
+        } else if (fs::is_regular_file(path)) {
             inputs.push_back(path);
+        } else {
+            std::cerr << "error: " << path.string() << " is not a file or directory\n";
+            return 1;
         }
     }
     std::ranges::sort(inputs); // A stable order, so output is comparable.
 
     for (const fs::path& input : inputs) {
         std::ifstream file{input, std::ios::binary};
+        if (!file) {
+            std::cerr << "error: can't read " << input.string() << '\n';
+            return 1;
+        }
         const std::vector<char> bytes{std::istreambuf_iterator<char>{file}, {}};
         std::vector<std::uint8_t> data(bytes.begin(), bytes.end());
         static_cast<void>(LLVMFuzzerTestOneInput(data.data(), data.size()));

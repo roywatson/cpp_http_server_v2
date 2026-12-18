@@ -11,6 +11,7 @@
 #include <openssl/x509v3.h>
 
 #include <array>
+#include <cerrno>
 #include <chrono>
 #include <csignal>
 #include <memory>
@@ -136,22 +137,34 @@ TlsOptions write_certificate(const TempDir& dir, const TestCertificate& certific
     return {.certificate_chain = dir.path() / "cert.pem", .private_key = dir.path() / "key.pem"};
 }
 
+void TlsClient::ContextDeleter::operator()(ssl_ctx_st* context) const noexcept {
+    SSL_CTX_free(context);
+}
+
+void TlsClient::SessionDeleter::operator()(ssl_st* ssl) const noexcept {
+    SSL_free(ssl);
+}
+
 TlsClient::TlsClient(std::uint16_t port, const TestCertificate& trusted,
                      const TlsClientOptions& options)
     : context_{new_client_context()} {
-    if (context_ == nullptr) {
+    if (!context_) {
         fail("creating the client TLS context failed");
     }
     // Trust exactly the test certificate.
     const BioPtr pem{BIO_new_mem_buf(trusted.certificate_pem.data(),
                                      static_cast<int>(trusted.certificate_pem.size()))};
     const X509Ptr anchor{PEM_read_bio_X509(pem.get(), nullptr, nullptr, nullptr)};
-    if (!anchor || X509_STORE_add_cert(SSL_CTX_get_cert_store(context_), anchor.get()) != 1) {
+    if (!anchor || X509_STORE_add_cert(SSL_CTX_get_cert_store(context_.get()), anchor.get()) != 1) {
         fail("loading the trusted certificate failed");
     }
-    SSL_CTX_set_verify(context_, SSL_VERIFY_PEER, nullptr);
+    SSL_CTX_set_verify(context_.get(), SSL_VERIFY_PEER, nullptr);
     if (options.max_version != 0) {
-        SSL_CTX_set_max_proto_version(context_, options.max_version);
+        SSL_CTX_set_max_proto_version(context_.get(), options.max_version);
+    }
+    if (!options.groups.empty() &&
+        SSL_CTX_set1_groups_list(context_.get(), options.groups.c_str()) != 1) {
+        fail("setting the groups failed");
     }
     if (!options.alpn.empty()) {
         // ALPN's wire format: each name preceded by its length.
@@ -160,7 +173,7 @@ TlsClient::TlsClient(std::uint16_t port, const TestCertificate& trusted,
             wire.push_back(static_cast<unsigned char>(protocol.size()));
             wire.insert(wire.end(), protocol.begin(), protocol.end());
         }
-        if (SSL_CTX_set_alpn_protos(context_, wire.data(),
+        if (SSL_CTX_set_alpn_protos(context_.get(), wire.data(),
                                     static_cast<unsigned int>(wire.size())) != 0) {
             fail("setting ALPN failed");
         }
@@ -168,43 +181,66 @@ TlsClient::TlsClient(std::uint16_t port, const TestCertificate& trusted,
 
     socket_ = connect_loopback(port);
     socket_.set_receive_timeout(5s);
-    ssl_ = SSL_new(context_);
+    ssl_.reset(SSL_new(context_.get()));
     // SNI. SSL_set_tlsext_host_name() is a macro with a C-style cast, which
     // GCC's -Wold-style-cast rejects, so this is what it expands to.
     std::array<char, 10> host_name{"localhost"};
-    if (ssl_ == nullptr || SSL_set_fd(ssl_, socket_.native_handle()) != 1 ||
-        SSL_ctrl(ssl_, SSL_CTRL_SET_TLSEXT_HOSTNAME, TLSEXT_NAMETYPE_host_name, host_name.data()) !=
-            1 ||
-        X509_VERIFY_PARAM_set1_host(SSL_get0_param(ssl_), "localhost", 0) != 1) {
+    if (!ssl_ || SSL_set_fd(ssl_.get(), socket_.native_handle()) != 1 ||
+        SSL_ctrl(ssl_.get(), SSL_CTRL_SET_TLSEXT_HOSTNAME, TLSEXT_NAMETYPE_host_name,
+                 host_name.data()) != 1 ||
+        X509_VERIFY_PARAM_set1_host(SSL_get0_param(ssl_.get()), "localhost", 0) != 1) {
         fail("creating the client TLS session failed");
     }
-    if (SSL_connect(ssl_) != 1) {
+    if (SSL_connect(ssl_.get()) != 1) {
         fail("TLS handshake failed");
     }
 }
 
-TlsClient::~TlsClient() {
-    SSL_free(ssl_);
-    SSL_CTX_free(context_);
-}
+TlsClient::~TlsClient() = default;
 
 void TlsClient::write(std::string_view text) {
     ERR_clear_error();
     std::size_t written = 0;
-    if (!text.empty() && SSL_write_ex(ssl_, text.data(), text.size(), &written) != 1) {
+    if (!text.empty() && SSL_write_ex(ssl_.get(), text.data(), text.size(), &written) != 1) {
         fail("TLS write failed");
     }
+}
+
+std::string TlsClient::seal(std::string_view text) {
+    // Writes go to a memory BIO for the moment. SSL_set0_wbio releases the
+    // session's reference to the socket BIO, so take one to put it back.
+    BIO* socket_bio = SSL_get_wbio(ssl_.get());
+    BIO* memory = BIO_new(BIO_s_mem());
+    if (memory == nullptr || BIO_up_ref(socket_bio) != 1) {
+        BIO_free(memory);
+        fail("sealing TLS records failed");
+    }
+    SSL_set0_wbio(ssl_.get(), memory);
+    ERR_clear_error();
+    std::size_t written = 0;
+    const bool ok = SSL_write_ex(ssl_.get(), text.data(), text.size(), &written) == 1;
+    std::string records = contents(memory);
+    SSL_set0_wbio(ssl_.get(), socket_bio); // Frees the memory BIO.
+    if (!ok) {
+        fail("sealing TLS records failed");
+    }
+    return records;
+}
+
+void TlsClient::write_raw(std::string_view bytes) {
+    write_string(socket_, bytes);
 }
 
 std::size_t TlsClient::read_some(std::span<std::byte> buffer, std::error_code& ec) {
     ec.clear();
     ERR_clear_error();
+    errno = 0; // SSL_ERROR_SYSCALL reads it below; a stale value would mask a clean close.
     std::size_t n = 0;
-    const int result = SSL_read_ex(ssl_, buffer.data(), buffer.size(), &n);
+    const int result = SSL_read_ex(ssl_.get(), buffer.data(), buffer.size(), &n);
     if (result == 1) {
         return n;
     }
-    switch (SSL_get_error(ssl_, result)) {
+    switch (SSL_get_error(ssl_.get(), result)) {
     case SSL_ERROR_ZERO_RETURN:
         break; // close_notify.
     case SSL_ERROR_WANT_READ:
@@ -231,20 +267,27 @@ ClientResponse TlsClient::read_response(bool head_request) {
 }
 
 bool TlsClient::received_close_notify() const {
-    return (static_cast<unsigned>(SSL_get_shutdown(ssl_)) &
+    return (static_cast<unsigned>(SSL_get_shutdown(ssl_.get())) &
             static_cast<unsigned>(SSL_RECEIVED_SHUTDOWN)) != 0;
 }
 
 std::string TlsClient::alpn() const {
     const unsigned char* data = nullptr;
     unsigned int length = 0;
-    SSL_get0_alpn_selected(ssl_, &data, &length);
+    SSL_get0_alpn_selected(ssl_.get(), &data, &length);
     const std::span selected{data, data == nullptr ? 0 : length};
     return {selected.begin(), selected.end()};
 }
 
 std::string TlsClient::version() const {
-    return SSL_get_version(ssl_);
+    return SSL_get_version(ssl_.get());
+}
+
+std::string TlsClient::group() const {
+    // SSL_get0_group_name would do, but needs OpenSSL 3.2.
+    const auto id = static_cast<int>(SSL_get_negotiated_group(ssl_.get()));
+    const char* name = SSL_group_to_name(ssl_.get(), id);
+    return name != nullptr ? name : "";
 }
 
 } // namespace http::test

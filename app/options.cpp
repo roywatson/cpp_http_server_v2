@@ -59,7 +59,7 @@ std::string usage() {
     return std::format(
         R"(Usage: cpp_http_server [options]
 
-A small HTTP/1.1 server. Serves the files under --root, plus a few example
+A small HTTP/1.1 and HTTP/2 server. Serves the files under --root, plus a few example
 routes (/hello/{{name}}, /echo, /count/{{n}}).
 
 Options:
@@ -72,6 +72,9 @@ Options:
                       gzip
   --tls-cert FILE     serve HTTPS: the certificate chain, PEM (needs --tls-key)
   --tls-key FILE      the certificate's private key, PEM, unencrypted
+  --tls-groups LIST   the key exchanges HTTPS clients may use, colon-separated
+                      (e.g. X25519:P-256; default: OpenSSL's, which from
+                      OpenSSL 3.5 include post-quantum X25519MLKEM768)
   --cors ORIGIN       let scripts from ORIGIN (e.g. https://example.com)
                       read responses; repeat for more origins, or give *
                       for any
@@ -90,6 +93,10 @@ With --io events:
                       per core; here {})
   --max-connections N open connections before new ones get 503
                       (default: 10000)
+  --no-http2          serve HTTP/1.1 only; otherwise HTTP/2 too, over TLS
+                      to clients that offer h2, and over plain TCP to
+                      clients that start with its preface (in builds
+                      with HTTP/2 only)
 
 Logging and help:
   --log-level LEVEL   debug, info, warn or error (default: info)
@@ -99,6 +106,8 @@ Logging and help:
 
 Ctrl-C (SIGINT) or SIGTERM stops the server gracefully: it stops accepting,
 finishes requests in progress and exits. A second signal exits at once.
+SIGHUP reloads the TLS certificate and key, for renewals; if they don't
+load, the server keeps the ones it has.
 )",
         http::default_thread_count(), http::default_loop_count());
 }
@@ -121,6 +130,34 @@ std::optional<std::string> set_count(std::size_t& target, std::string_view value
     return std::nullopt;
 }
 
+/// Applies --tls-cert, --tls-key or --tls-groups, like set_option().
+std::optional<std::string> set_tls_option(Options& options, std::string_view name,
+                                          std::string_view value) {
+    if (name == "--tls-cert") {
+        options.tls_certificate = value;
+    } else if (name == "--tls-key") {
+        options.tls_key = value;
+    } else { // --tls-groups
+        if (value.empty()) {
+            return std::string{"invalid TLS groups '' (expected e.g. X25519:P-256)"};
+        }
+        options.tls_groups = value;
+    }
+    return std::nullopt;
+}
+
+/// Checks that the TLS options make sense together. Returns a message
+/// describing the problem, or nothing.
+std::optional<std::string> check_tls_options(const Options& options) {
+    if (options.tls_certificate.empty() != options.tls_key.empty()) {
+        return std::string{"--tls-cert and --tls-key go together"};
+    }
+    if (!options.tls_groups.empty() && options.tls_certificate.empty()) {
+        return std::string{"--tls-groups needs --tls-cert and --tls-key"};
+    }
+    return std::nullopt;
+}
+
 /// Applies an option that takes a value. Returns a message describing the
 /// problem, or nothing on success. `name` must be one listed in
 /// takes_value().
@@ -137,10 +174,8 @@ std::optional<std::string> set_option(Options& options, std::string_view name,
         options.port = *port;
     } else if (name == "--root") {
         options.root = value;
-    } else if (name == "--tls-cert") {
-        options.tls_certificate = value;
-    } else if (name == "--tls-key") {
-        options.tls_key = value;
+    } else if (name.starts_with("--tls-")) {
+        return set_tls_option(options, name, value);
     } else if (name == "--cors") {
         if (value.empty()) {
             return std::string{"invalid CORS origin '' (expected e.g. https://example.com or *)"};
@@ -175,7 +210,8 @@ std::optional<std::string> set_option(Options& options, std::string_view name,
 
 /// Options that take no value.
 bool is_flag(std::string_view name) {
-    return name == "--no-access-log" || name == "--list-dirs" || name == "--no-gzip";
+    return name == "--no-access-log" || name == "--list-dirs" || name == "--no-gzip" ||
+           name == "--no-http2";
 }
 
 /// Applies an option for which is_flag() is true.
@@ -184,6 +220,8 @@ void set_flag(Options& options, std::string_view name) {
         options.directory_listing = true;
     } else if (name == "--no-gzip") {
         options.compression = false;
+    } else if (name == "--no-http2") {
+        options.http2 = false;
     } else { // --no-access-log
         options.access_log = false;
     }
@@ -191,13 +229,14 @@ void set_flag(Options& options, std::string_view name) {
 
 bool takes_value(std::string_view name) {
     static constexpr std::array names = {
-        std::string_view{"--host"},     std::string_view{"-p"},
-        std::string_view{"--port"},     std::string_view{"--root"},
-        std::string_view{"-t"},         std::string_view{"--threads"},
-        std::string_view{"--queue"},    std::string_view{"--log-level"},
-        std::string_view{"--io"},       std::string_view{"--max-connections"},
-        std::string_view{"--loops"},    std::string_view{"--cors"},
-        std::string_view{"--tls-cert"}, std::string_view{"--tls-key"},
+        std::string_view{"--host"},       std::string_view{"-p"},
+        std::string_view{"--port"},       std::string_view{"--root"},
+        std::string_view{"-t"},           std::string_view{"--threads"},
+        std::string_view{"--queue"},      std::string_view{"--log-level"},
+        std::string_view{"--io"},         std::string_view{"--max-connections"},
+        std::string_view{"--loops"},      std::string_view{"--cors"},
+        std::string_view{"--tls-cert"},   std::string_view{"--tls-key"},
+        std::string_view{"--tls-groups"},
     };
     return std::ranges::find(names, name) != names.end();
 }
@@ -246,10 +285,16 @@ ParseResult parse_options(std::span<const std::string_view> args) {
             return error(*problem);
         }
     }
-    if (options.tls_certificate.empty() != options.tls_key.empty()) {
-        return error("--tls-cert and --tls-key go together");
+    if (const auto problem = check_tls_options(options)) {
+        return error(*problem);
     }
     return options;
+}
+
+http::TlsOptions tls_options(const Options& options) {
+    return {.certificate_chain = options.tls_certificate,
+            .private_key = options.tls_key,
+            .groups = options.tls_groups};
 }
 
 } // namespace app

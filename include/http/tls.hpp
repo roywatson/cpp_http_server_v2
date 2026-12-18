@@ -10,13 +10,30 @@ struct ssl_ctx_st;
 
 namespace http {
 
-/// Where a TLS server finds its certificate and key, both PEM files.
+/// Where a TLS server finds its certificate and key, both PEM files, and
+/// how it agrees keys with clients.
 struct TlsOptions {
     /// The server's certificate, followed by any intermediate certificates
     /// a client needs to verify it (the "full chain" file).
     std::filesystem::path certificate_chain;
     /// The private key for the first certificate. Must not be encrypted.
     std::filesystem::path private_key;
+    /// The key-exchange groups a client may use, in OpenSSL's list format:
+    /// names separated by colons, such as "X25519:P-256". A client that
+    /// supports none of them can't connect. Which one a connection uses is
+    /// mostly the client's choice: with TLS 1.3, OpenSSL takes a group the
+    /// client sent a key share for, if the list has one, rather than ask
+    /// for another and cost a round trip. So the list decides what is
+    /// allowed; its order matters little.
+    ///
+    /// Empty for OpenSSL's defaults. From OpenSSL 3.5 those prefer the
+    /// post-quantum hybrid X25519MLKEM768, which protects recorded traffic
+    /// against a future quantum computer but makes a full handshake cost
+    /// the server a third to a half more CPU than X25519 alone.
+    ///
+    /// The initializer lets callers' designated initializers leave it out
+    /// without a missing-field warning.
+    std::string groups = {}; // NOLINT(readability-redundant-member-init)
 };
 
 /// A TLS configuration that failed to load.
@@ -30,7 +47,8 @@ public:
 /// thread. Set it as ServerConfig::tls to serve HTTPS.
 ///
 /// Settings:
-/// - TLS 1.2 and 1.3 only, with OpenSSL's default ciphers.
+/// - TLS 1.2 and 1.3 only, with OpenSSL's default ciphers, and its default
+///   key-exchange groups unless TlsOptions::groups says otherwise.
 /// - ALPN: "http/1.1" is selected when the client offers it. A client
 ///   offering only other protocols (such as "h2") gets no ALPN answer and
 ///   may continue with HTTP/1.1 or give up.
@@ -41,7 +59,8 @@ public:
 class TlsContext {
 public:
     /// Loads the certificate chain and key and checks they match. Throws
-    /// TlsError, naming the file and OpenSSL's reason, if anything fails.
+    /// TlsError, naming the file and OpenSSL's reason, if anything fails,
+    /// or if `options.groups` names a group OpenSSL doesn't know.
     explicit TlsContext(const TlsOptions& options);
     ~TlsContext();
 

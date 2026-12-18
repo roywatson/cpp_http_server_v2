@@ -30,6 +30,10 @@ enum class Method {
 enum class Version {
     Http10,
     Http11,
+    /// HTTP/2 (RFC 9113), with the event loops. Its requests look like
+    /// HTTP/1.1's to handlers: the same Request, with lowercase header
+    /// names, and a Host header made from the :authority pseudo-header.
+    Http2,
 };
 
 [[nodiscard]] std::string_view to_string(Version version) noexcept;
@@ -58,6 +62,7 @@ struct Request {
     /// Whether the client wants the connection kept open after this request.
     /// HTTP/1.1 defaults to yes unless "Connection: close" is sent, and
     /// HTTP/1.0 defaults to no unless "Connection: keep-alive" is sent.
+    /// HTTP/2 connections always stay open: it has no Connection header.
     [[nodiscard]] bool keep_alive() const noexcept;
 
     friend bool operator==(const Request&, const Request&) = default;

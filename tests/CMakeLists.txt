@@ -14,6 +14,7 @@ add_executable(http_tests
     support/http_client.cpp
     support/net.cpp
     support/tls.cpp
+    app_routes_test.cpp
     compression_test.cpp
     conditional_test.cpp
     http_date_test.cpp
@@ -22,11 +23,14 @@ add_executable(http_tests
     middleware_test.cpp
     options_test.cpp
     poller_test.cpp
+    range_test.cpp
+    reload_test.cpp
     request_parser_test.cpp
     request_test.cpp
     response_test.cpp
     router_test.cpp
     server_test.cpp
+    shutdown_signals_test.cpp
     socket_test.cpp
     static_files_test.cpp
     stress_test.cpp
@@ -35,6 +39,11 @@ add_executable(http_tests
     tls_test.cpp
     url_test.cpp
     version_test.cpp)
+# HTTP/2 is optional (HTTP_ENABLE_HTTP2), and so are its tests.
+if(HTTP_ENABLE_HTTP2)
+    target_sources(http_tests PRIVATE support/http2.cpp hpack_test.cpp http2_server_test.cpp
+                                      http2_test.cpp)
+endif()
 target_include_directories(http_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
 # http_app brings in http::core.
 # zlib, to check compressed bodies independently of the server's encoder.

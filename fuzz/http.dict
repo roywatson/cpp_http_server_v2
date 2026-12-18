@@ -56,3 +56,10 @@
 "q=1.000"
 "*"
 "no-transform"
+
+# Range
+"bytes="
+"Range: "
+"If-Range: "
+"-"
+","

@@ -5,7 +5,9 @@
 
 #include <cstddef>
 #include <optional>
+#include <string>
 #include <string_view>
+#include <utility>
 #include <variant>
 
 namespace http {
@@ -92,6 +94,13 @@ public:
     /// Discards all state, ready for a new request.
     void reset();
 
+    /// Whether to send "100 Continue" now: true once per request, after
+    /// parse() returned NeedMore for an HTTP/1.1 request with
+    /// "Expect: 100-continue" whose headers are complete and whose body is
+    /// still to come. Such a client waits for it (or for about a second)
+    /// before sending the body. Clears the flag.
+    [[nodiscard]] bool take_continue() noexcept { return std::exchange(continue_due_, false); }
+
 private:
     enum class State {
         RequestLine,
@@ -145,6 +154,10 @@ private:
     std::size_t header_bytes_{0};
     std::size_t body_remaining_{0};
     bool chunked_{false};
+    bool continue_due_{false};
+    /// The host of an absolute-form target, which replaces Host once the
+    /// header section is complete.
+    std::optional<std::string> target_authority_;
 };
 
 } // namespace http

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "http/config.hpp"
 #include "http/listener.hpp"
 #include "http/request_parser.hpp"
 #include "http/router.hpp"
@@ -24,6 +25,7 @@ namespace http {
 class ThreadPool;
 
 namespace detail {
+class CurrentTls;
 class LingeringSockets;
 } // namespace detail
 
@@ -98,12 +100,21 @@ struct ServerConfig {
     Timeouts timeouts{};
     /// Requests served on one connection before it is closed. Without a cap,
     /// a few keep-alive clients could hold every worker indefinitely.
+    /// HTTP/1.x only: an HTTP/2 connection serves its streams side by side,
+    /// and is meant to stay open.
     std::size_t max_requests_per_connection = 100;
+    /// IoModel::Events: serve HTTP/2 to clients that ask for it, over TLS
+    /// through ALPN ("h2"), and over plain TCP to clients that start with
+    /// the HTTP/2 connection preface ("h2c" with prior knowledge). The
+    /// thread pool serves HTTP/1.1 only. On by default where HTTP/2 is built
+    /// in (http2_available); in a build without it, true is refused.
+    bool http2 = http2_available;
     ParserLimits parser_limits{};
 
     /// Serve HTTPS with this certificate and key; null for plain HTTP. See
-    /// make_tls_context(). With TLS, connections the server has no room for
-    /// are closed rather than answered with 503, which they couldn't read
+    /// make_tls_context(), and Server::set_tls() to replace it while the
+    /// server runs. With TLS, connections the server has no room for are
+    /// closed rather than answered with 503, which they couldn't read
     /// before a TLS handshake.
     std::shared_ptr<const TlsContext> tls;
 
@@ -149,22 +160,40 @@ public:
 
     [[nodiscard]] std::uint16_t port() const noexcept { return listener_.port(); }
 
+    /// Replaces the TLS certificate and settings, for instance with a renewed
+    /// certificate, without a restart. Connections accepted from now on use
+    /// `tls`; those already open keep the one they started with until they
+    /// close. Safe to call from any thread, before or during run(), but not
+    /// from a signal handler (it takes a lock).
+    ///
+    /// Throws std::invalid_argument if `tls` is null, and std::logic_error
+    /// if the server was created without TLS: a plain HTTP server can't be
+    /// turned into an HTTPS one.
+    void set_tls(std::shared_ptr<const TlsContext> tls);
+
+    /// The TLS context new connections use; null for plain HTTP.
+    [[nodiscard]] std::shared_ptr<const TlsContext> tls() const;
+
 private:
     void run_threads();
     void run_events();
-    void accept_connections(ThreadPool& pool, detail::LingeringSockets& rejected);
+    /// Returns false if accepting ran out of descriptors or memory, and
+    /// should pause.
+    [[nodiscard]] bool accept_connections(ThreadPool& pool, detail::LingeringSockets& rejected);
     [[nodiscard]] Socket reject(Socket socket) const;
     void report_error(std::string_view message) const;
 
-    ServerConfig config_;
+    ServerConfig config_; // Its `tls` is moved into tls_.
     Router router_;
     Listener listener_;
+    /// Null for plain HTTP.
+    std::unique_ptr<detail::CurrentTls> tls_;
 
     // Connected socket pairs for the self-pipe trick: stop() writes a byte
     // to each `write` end, which wakes the poll() (or Poller) on the `read`
-    // end. One per event loop, since each loop drains its own; the thread
-    // pool model uses the first. Created in the constructor, so stop()
-    // never allocates.
+    // end. One per event loop, since each loop drains its own, plus one for
+    // the acceptor thread where there is one; the thread pool model uses
+    // the first. Created in the constructor, so stop() never allocates.
     struct WakeChannel {
         Socket read;
         Socket write;

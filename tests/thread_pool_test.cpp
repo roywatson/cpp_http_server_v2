@@ -127,6 +127,33 @@ TEST_CASE("ThreadPool::saturated reports work waiting with no free worker", "[th
     CHECK_FALSE(pool.saturated());
 }
 
+TEST_CASE("ThreadPool::saturated stays false while tasks run one at a time", "[thread_pool]") {
+    // One task at a time never needs more than one worker. A task that
+    // finished before try_submit() counted it once wrapped the count of
+    // outstanding tasks around, and saturated() flickered true on an idle
+    // pool, shedding keep-alive for nothing.
+    ThreadPool pool{4, 8};
+    std::atomic<bool> done{false};
+    std::atomic<bool> saw_saturated{false};
+    {
+        const std::jthread watcher{[&](const std::stop_token& stop) {
+            while (!stop.stop_requested()) {
+                if (pool.saturated()) {
+                    saw_saturated = true;
+                }
+            }
+        }};
+        for (int i = 0; i < 100'000 && !saw_saturated; ++i) {
+            done = false;
+            REQUIRE(pool.try_submit([&] { done = true; }));
+            while (!done) {
+                std::this_thread::yield();
+            }
+        }
+    }
+    CHECK_FALSE(saw_saturated);
+}
+
 TEST_CASE("ThreadPool runs queued tasks before shutting down", "[thread_pool]") {
     std::atomic<int> runs{0};
     {
